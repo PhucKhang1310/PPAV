@@ -8,6 +8,7 @@ Supports both:
 
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
@@ -70,6 +71,15 @@ class PaillierBackend(ActivationCryptoBackend):
         self.precision_bits = int(precision_bits)
         self.precision = 2.0 ** (-self.precision_bits)
         self.num_workers = max(int(num_workers), 0)
+        self._executor: ProcessPoolExecutor | None = None
+
+    def _get_executor(self) -> ProcessPoolExecutor | None:
+        if self.num_workers <= 1:
+            return None
+        if self._executor is None:
+            self._executor = ProcessPoolExecutor(max_workers=self.num_workers)
+            atexit.register(self._executor.shutdown, wait=False)
+        return self._executor
 
     def keygen(self) -> tuple[PublicContext, SecretKeyMaterial]:
         paillier = _import_phe()
@@ -117,8 +127,9 @@ class PaillierBackend(ActivationCryptoBackend):
                 (pub_key.n, values[i : i + chunk_size], self.precision)
                 for i in range(0, len(values), chunk_size)
             ]
-            with ProcessPoolExecutor(max_workers=self.num_workers) as pool:
-                chunks = list(pool.map(_encrypt_chunk, tasks))
+            pool = self._get_executor()
+            assert pool is not None
+            chunks = list(pool.map(_encrypt_chunk, tasks))
             cts = [
                 paillier.EncryptedNumber(pub_key, raw_ct, exp)
                 for chunk in chunks
@@ -210,7 +221,11 @@ class PaillierBackend(ActivationCryptoBackend):
                 lengths.append(len(ct.payload))
 
             flat_vals = gate.threshold_decrypt_paillier_numbers(
-                flat_cts, pub_key=pub_ctx.raw, manifest=manifest
+                flat_cts,
+                pub_key=pub_ctx.raw,
+                manifest=manifest,
+                num_workers=self.num_workers,
+                executor=self._get_executor(),
             )
 
             outputs: list[np.ndarray] = []

@@ -10,6 +10,7 @@ Ensures that authorized decryption only happens when:
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import hmac
 import secrets
@@ -23,6 +24,17 @@ from .threshold_paillier import (
     combine_and_decode_phe,
     partial_decrypt_raw,
 )
+
+
+def _partial_decrypt_chunk(
+    args: tuple[list[int], int, int, int],
+) -> list[PartialDecryption]:
+    """Worker helper for multiprocessing Paillier partial decryptions."""
+    ciphertext_ints, exp, n_sq, index = args
+    return [
+        PartialDecryption(index=index, value=pow(ct_int, exp, n_sq))
+        for ct_int in ciphertext_ints
+    ]
 
 
 class PolicyViolationError(PermissionError):
@@ -151,6 +163,8 @@ class KeyCustodian:
         self,
         ciphertext_ints: Sequence[int],
         manifest: AggregationManifest,
+        num_workers: int = 0,
+        executor: ProcessPoolExecutor | None = None,
     ) -> list[PartialDecryption]:
         """Verify manifest and compute Paillier partial decryptions without exposing share."""
         if self._paillier_share is None:
@@ -159,7 +173,23 @@ class KeyCustodian:
             )
         self.verify_manifest(manifest)
         self.approved_requests += 1
-        return [partial_decrypt_raw(ct_int, self._paillier_share) for ct_int in ciphertext_ints]
+        share = self._paillier_share
+        ct_list = list(ciphertext_ints)
+        if num_workers > 1 and len(ct_list) >= num_workers * 16:
+            n_sq = share.n * share.n
+            exp = share.delta * share.value
+            chunk_size = (len(ct_list) + num_workers - 1) // num_workers
+            tasks = [
+                (ct_list[i : i + chunk_size], exp, n_sq, share.index)
+                for i in range(0, len(ct_list), chunk_size)
+            ]
+            if executor is not None:
+                chunks = list(executor.map(_partial_decrypt_chunk, tasks))
+            else:
+                with ProcessPoolExecutor(max_workers=num_workers) as pool:
+                    chunks = list(pool.map(_partial_decrypt_chunk, tasks))
+            return [part for chunk in chunks for part in chunk]
+        return [partial_decrypt_raw(ct_int, share) for ct_int in ct_list]
 
 
 class DecryptionGate:
@@ -214,6 +244,8 @@ class DecryptionGate:
         pub_key: Any,
         manifest: AggregationManifest,
         active_custodian_indices: Sequence[int] | None = None,
+        num_workers: int = 0,
+        executor: ProcessPoolExecutor | None = None,
     ) -> list[float]:
         """Decrypt a vector of `phe.EncryptedNumber`s via true partial decryption."""
         if self.mode != "threshold_partial":
@@ -231,7 +263,10 @@ class DecryptionGate:
 
         # Each custodian independently verifies manifest and computes partial decryptions
         per_custodian_partials = [
-            cust.compute_partial_decryptions(raw_cts, manifest) for cust in chosen
+            cust.compute_partial_decryptions(
+                raw_cts, manifest, num_workers=num_workers, executor=executor
+            )
+            for cust in chosen
         ]
 
         results: list[float] = []
