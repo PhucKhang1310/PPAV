@@ -24,9 +24,14 @@ class TrainingServer:
         dataset: DecryptedTrainingSet,
         cfg: AmpereConfig,
         device: torch.device,
+        gpu_ids: list[int] | None = None,
     ) -> list[dict[str, float]]:
-        """Train `server_net` in plaintext on decrypted activations (hard or soft labels)."""
-        self.server_net.to(device).train()
+        """Train `server_net` in plaintext on decrypted activations (hard or soft labels).
+
+        When `gpu_ids` contains 2+ CUDA devices (e.g. Kaggle T4 x2), wraps `server_net`
+        in `nn.DataParallel` for Phase 3 training and cleanly unwraps afterwards.
+        """
+        base_net = self.server_net.to(device).train()
 
         x_tensor = torch.from_numpy(dataset.activations.astype(np.float32, copy=False))
         use_soft = dataset.soft_labels is not None
@@ -49,8 +54,21 @@ class TrainingServer:
             drop_last=drop_last,
         )
 
+        # Wrap with DataParallel only when we have multiple GPUs and enough batch items
+        use_dp = (
+            gpu_ids is not None
+            and len(gpu_ids) > 1
+            and device.type == "cuda"
+            and batch_size >= len(gpu_ids)
+        )
+        train_model: nn.Module = (
+            nn.DataParallel(base_net, device_ids=gpu_ids) if use_dp else base_net
+        )
+        if use_dp:
+            print(f"[PPAV] Phase 3 using nn.DataParallel across GPUs: {gpu_ids}")
+
         optimizer = torch.optim.SGD(
-            self.server_net.parameters(),
+            base_net.parameters(),
             lr=cfg.server_lr,
             momentum=cfg.server_momentum,
             weight_decay=cfg.server_weight_decay,
@@ -69,7 +87,7 @@ class TrainingServer:
                 targets = targets.to(device, non_blocking=True)
 
                 optimizer.zero_grad()
-                logits = self.server_net(acts)
+                logits = train_model(acts)
                 if use_soft:
                     log_probs = F.log_softmax(logits, dim=1)
                     loss = -(targets * log_probs).sum(dim=1).mean()
@@ -86,6 +104,7 @@ class TrainingServer:
             scheduler.step()
             history.append({"epoch": float(epoch), "loss": epoch_loss / max(total, 1)})
 
+        self.server_net = base_net
         return history
 
     @torch.no_grad()

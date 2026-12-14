@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime
+import queue
 import random
 import time
 from typing import Any
@@ -32,10 +34,22 @@ def set_global_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def resolve_device(device_str: str) -> torch.device:
+def resolve_devices(device_str: str, use_multi_gpu: bool = True) -> list[torch.device]:
+    """Resolve one or more target devices (automatically uses all GPUs on T4 x2)."""
+    if "," in device_str:
+        return [torch.device(d.strip()) for d in device_str.split(",") if d.strip()]
     if device_str == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device_str)
+        if torch.cuda.is_available():
+            count = torch.cuda.device_count()
+            if use_multi_gpu and count > 1:
+                return [torch.device(f"cuda:{i}") for i in range(count)]
+            return [torch.device("cuda:0")]
+        return [torch.device("cpu")]
+    return [torch.device(device_str)]
+
+
+def resolve_device(device_str: str) -> torch.device:
+    return resolve_devices(device_str, use_multi_gpu=False)[0]
 
 
 class AmpereSFLOrchestrator:
@@ -44,8 +58,34 @@ class AmpereSFLOrchestrator:
     def __init__(self, cfg: ExperimentConfig, data_bundle: CIFAR10Bundle | None = None) -> None:
         cfg.validate()
         self.cfg = cfg
-        self.device = resolve_device(cfg.device)
+        self.devices = resolve_devices(cfg.device, use_multi_gpu=cfg.use_multi_gpu)
+        self.device = self.devices[0]
+        self.gpu_ids = [
+            d.index if d.index is not None else 0 for d in self.devices if d.type == "cuda"
+        ]
         self._data_bundle = data_bundle
+
+    def _run_across_devices(self, items: list[Any], fn: Any) -> list[Any]:
+        """Run `fn(item, device)` sequentially on 1 device or in parallel across multiple GPUs."""
+        if len(self.devices) <= 1 or len(items) <= 1:
+            return [fn(item, self.device) for item in items]
+
+        dev_queue: queue.Queue[torch.device] = queue.Queue()
+        for dev in self.devices:
+            dev_queue.put(dev)
+
+        def _worker(item: Any) -> Any:
+            dev = dev_queue.get()
+            try:
+                if dev.type == "cuda":
+                    with torch.cuda.device(dev):
+                        return fn(item, dev)
+                return fn(item, dev)
+            finally:
+                dev_queue.put(dev)
+
+        with ThreadPoolExecutor(max_workers=len(self.devices)) as pool:
+            return list(pool.map(_worker, items))
 
     def run(self, save_outputs: bool = True) -> ExperimentTelemetry:
         t_start = time.perf_counter()
@@ -124,24 +164,23 @@ class AmpereSFLOrchestrator:
             k: v.detach().cpu().clone() for k, v in split_model.aux_head.state_dict().items()
         }
 
+        devices_desc = ", ".join(str(d) for d in self.devices)
         print(
             f"[PPAV] Starting Phase 1 (Ampere Client Training): "
             f"{self.cfg.ampere.client_rounds} rounds x {self.cfg.ampere.client_local_epochs} epochs "
-            f"across {len(uav_clients)} UAVs on {self.device}"
+            f"across {len(uav_clients)} UAVs on [{devices_desc}]"
         )
         for rnd in range(1, self.cfg.ampere.client_rounds + 1):
-            c_states = []
-            a_states = []
-            counts = []
-            losses = []
-            for client in uav_clients:
-                cs, as_, cnt, loss = client.train_local(
-                    global_client_state, global_aux_state, self.cfg.ampere, self.device
-                )
-                c_states.append(cs)
-                a_states.append(as_)
-                counts.append(cnt)
-                losses.append(loss)
+            round_results = self._run_across_devices(
+                uav_clients,
+                lambda client, dev: client.train_local(
+                    global_client_state, global_aux_state, self.cfg.ampere, dev
+                ),
+            )
+            c_states = [r[0] for r in round_results]
+            a_states = [r[1] for r in round_results]
+            counts = [r[2] for r in round_results]
+            losses = [r[3] for r in round_results]
 
             global_client_state = fedavg_state_dicts(c_states, counts)
             global_aux_state = fedavg_state_dicts(a_states, counts)
@@ -167,10 +206,16 @@ class AmpereSFLOrchestrator:
             f"shamir={'on (' + self.cfg.shamir.mode + ')' if self.cfg.shamir.enabled else 'off'}"
         )
         t_extract = time.perf_counter()
-        client_raw_activations: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        for client in uav_clients:
-            acts, lbls = client.extract_activations(global_client_state, self.device)
-            client_raw_activations[client.client_id] = (acts, lbls)
+        extracted_pairs = self._run_across_devices(
+            uav_clients,
+            lambda client, dev: (
+                client.client_id,
+                client.extract_activations(global_client_state, dev),
+            ),
+        )
+        client_raw_activations: dict[str, tuple[np.ndarray, np.ndarray]] = {
+            cid: pair for cid, pair in extracted_pairs
+        }
         telemetry.phase2_extract_sec = time.perf_counter() - t_extract
 
         # Optional shared alignment state for Method 3 (multi_proto)
@@ -274,7 +319,10 @@ class AmpereSFLOrchestrator:
         # PHASE 3: Plaintext Server-Side Training on GPU & End-to-End Eval
         # ------------------------------------------------------------------
         t_p3 = time.perf_counter()
-        train_server.train_on_activations(server_dataset, self.cfg.ampere, self.device)
+        dp_ids = self.gpu_ids if (self.cfg.use_data_parallel and len(self.gpu_ids) > 1) else None
+        train_server.train_on_activations(
+            server_dataset, self.cfg.ampere, self.device, gpu_ids=dp_ids
+        )
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
 
         eval_res = train_server.evaluate_end_to_end(

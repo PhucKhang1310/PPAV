@@ -1,0 +1,8 @@
+# Dual-GPU preset (e.g., Kaggle GPU T4 x2)
+device: "auto"
+use_multi_gpu: true
+use_data_parallel: true
+
+ampere:
+  # Slightly larger server batch size gives better utilization across 2 GPUs with DataParallel
+  server_batch_size: 128

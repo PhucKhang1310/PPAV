@@ -82,7 +82,9 @@ class AggregationConfig:
 @dataclass
 class ExperimentConfig:
     seed: int = 42
-    device: str = "auto"
+    device: str = "auto"  # "auto", "cpu", "cuda", or comma-separated e.g. "cuda:0,cuda:1"
+    use_multi_gpu: bool = True
+    use_data_parallel: bool = True
     output_dir: str = "outputs"
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -185,6 +187,8 @@ def load_config(
     cfg = ExperimentConfig(
         seed=merged.get("seed", 42),
         device=merged.get("device", "auto"),
+        use_multi_gpu=merged.get("use_multi_gpu", True),
+        use_data_parallel=merged.get("use_data_parallel", True),
         output_dir=merged.get("output_dir", "outputs"),
         dataset=DatasetConfig(**merged.get("dataset", {})),
         model=ModelConfig(**merged.get("model", {})),
