@@ -1,0 +1,11 @@
+crypto:
+  scheme: "paillier"
+  paillier_key_size: 2048
+  paillier_precision_bits: 16
+  paillier_num_workers: 0
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "threshold_partial"
+  min_contributors: 3

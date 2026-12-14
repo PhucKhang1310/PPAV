@@ -1,0 +1,6 @@
+aggregation:
+  method: "concat"
+shamir:
+  # Method 1 concatenates individual records; policy check still verifies
+  # contributions came from at least min_contributors distinct clients.
+  min_contributors: 3

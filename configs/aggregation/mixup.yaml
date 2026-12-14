@@ -1,0 +1,6 @@
+aggregation:
+  method: "mixup"
+  mixup_num_samples: 1000
+  mixup_group_size: 3
+  mixup_dirichlet_alpha: 1.0
+  mixup_max_sample_reuse: 5

@@ -1,0 +1,4 @@
+aggregation:
+  method: "class_proto"
+  estimate_variance: true
+  synthetic_samples_per_prototype: 50

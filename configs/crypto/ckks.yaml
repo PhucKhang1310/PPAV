@@ -1,0 +1,11 @@
+crypto:
+  scheme: "ckks"
+  ckks_poly_modulus_degree: 8192
+  ckks_coeff_mod_bit_sizes: [60, 40, 40, 60]
+  ckks_global_scale_bits: 40
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "key_split"
+  min_contributors: 3

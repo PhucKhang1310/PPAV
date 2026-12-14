@@ -1,0 +1,11 @@
+torch>=2.2.0
+torchvision>=0.17.0
+numpy>=1.26.0
+scikit-learn>=1.4.0
+pyyaml>=6.0.1
+phe>=1.5.0
+tenseal>=0.3.14
+tqdm>=4.66.0
+pytest>=8.0.0
+# Optional C-accelerated big-int math for faster Paillier on Linux:
+# gmpy2>=2.1.5

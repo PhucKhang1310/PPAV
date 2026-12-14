@@ -1,0 +1,7 @@
+aggregation:
+  method: "multi_proto"
+  prototypes_per_class: 5
+  alignment: "shared_anchors" # or "fed_kmeans"
+  fed_kmeans_rounds: 2
+  estimate_variance: true
+  synthetic_samples_per_prototype: 20

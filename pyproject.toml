@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ppav"
+version = "0.1.0"
+description = "Privacy-Preserving Ampere Split Federated Learning with Switchable HE (CKKS/Paillier), Activation Aggregation, and Shamir's Secret Sharing"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "numpy>=1.26.0",
+    "scikit-learn>=1.4.0",
+    "pyyaml>=6.0.1",
+    "phe>=1.5.0",
+    "tenseal>=0.3.14",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+accel = [
+    "gmpy2>=2.1.5",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[project.scripts]
+ppav-run = "ppav.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

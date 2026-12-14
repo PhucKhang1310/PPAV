@@ -1,0 +1,73 @@
+seed: 42
+device: "auto" # "auto", "cuda", or "cpu"
+output_dir: "outputs"
+
+dataset:
+  name: "cifar10"
+  data_dir: "./data"
+  num_classes: 10
+  partition: "dirichlet" # "iid" or "dirichlet"
+  dirichlet_alpha: 0.5
+  num_clients: 5
+  batch_size: 64
+  num_workers: 2
+  # Optional cap per client for fast debugging (null = use full client split)
+  max_samples_per_client: null
+
+model:
+  backbone: "resnet18" # "resnet18" or "mobilenet_v2"
+  cut_layer: 2         # 1, 2, or 3
+  # Optional 1x1 conv bottleneck at the cut boundary (null = disabled)
+  bottleneck_channels: null
+  aux_hidden_dim: 128
+
+ampere:
+  # Phase 1: decoupled local client + auxiliary training with FedAvg sync
+  client_rounds: 5
+  client_local_epochs: 2
+  client_lr: 0.01
+  client_momentum: 0.9
+  client_weight_decay: 5.0e-4
+  # Phase 3: plaintext server-side training on decrypted aggregates
+  server_epochs: 20
+  server_batch_size: 64
+  server_lr: 0.01
+  server_momentum: 0.9
+  server_weight_decay: 5.0e-4
+
+crypto:
+  scheme: "none" # "none", "paillier", or "ckks"
+  # Paillier settings
+  paillier_key_size: 2048
+  paillier_precision_bits: 16
+  paillier_num_workers: 0 # 0 = single-process; >0 = ProcessPoolExecutor workers
+  # CKKS (TenSEAL) settings
+  ckks_poly_modulus_degree: 8192
+  ckks_coeff_mod_bit_sizes: [60, 40, 40, 60]
+  ckks_global_scale_bits: 40
+
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  # "key_split" works for both CKKS & Paillier; "threshold_partial" uses true
+  # partial decryption for Paillier (no full private key reconstruction)
+  mode: "key_split"
+  # Policy enforced by custodians before authorizing aggregate decryption
+  min_contributors: 3
+
+aggregation:
+  method: "concat" # "concat", "class_proto", "multi_proto", or "mixup"
+  # Method 1 (concat) / Method 4 (mixup) optional cap on activations per client
+  max_activations_per_client: null
+  # Method 2 & 3 (prototypes)
+  prototypes_per_class: 5
+  alignment: "shared_anchors" # "shared_anchors" or "fed_kmeans"
+  fed_kmeans_rounds: 2
+  estimate_variance: true
+  synthetic_samples_per_prototype: 20
+  # Method 4 (mixup)
+  mixup_num_samples: 1000
+  mixup_group_size: 3
+  mixup_dirichlet_alpha: 1.0
+  mixup_max_sample_reuse: 5
