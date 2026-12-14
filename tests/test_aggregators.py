@@ -54,7 +54,7 @@ def test_all_aggregators_with_all_crypto_backends(scheme: str, method: str) -> N
         paillier_key_size=512,
         paillier_precision_bits=16,
         ckks_poly_modulus_degree=4096,
-        ckks_coeff_mod_bit_sizes=[40, 20, 20, 40],
+        ckks_coeff_mod_bit_sizes=[30, 20, 20, 30],
         ckks_global_scale_bits=20,
     )
     shamir_cfg = ShamirConfig(

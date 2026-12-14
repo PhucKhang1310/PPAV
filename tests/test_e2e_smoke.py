@@ -85,7 +85,7 @@ def test_e2e_ampere_orchestrator_smoke(scheme: str, method: str) -> None:
             scheme=scheme,
             paillier_key_size=512,
             ckks_poly_modulus_degree=4096,
-            ckks_coeff_mod_bit_sizes=[40, 20, 20, 40],
+            ckks_coeff_mod_bit_sizes=[30, 20, 20, 30],
             ckks_global_scale_bits=20,
         ),
         shamir=ShamirConfig(

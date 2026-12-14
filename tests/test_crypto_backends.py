@@ -39,7 +39,7 @@ def test_crypto_backend_homomorphic_add_and_weighted_sum(scheme: str, shamir_mod
         paillier_key_size=512,  # Fast key size for unit tests
         paillier_precision_bits=16,
         ckks_poly_modulus_degree=4096,
-        ckks_coeff_mod_bit_sizes=[40, 20, 20, 40],
+        ckks_coeff_mod_bit_sizes=[30, 20, 20, 30],
         ckks_global_scale_bits=20,
     )
     shamir_cfg = ShamirConfig(
@@ -90,7 +90,7 @@ def test_ckks_multi_chunk_packing_above_slot_count() -> None:
     crypto_cfg = CryptoConfig(
         scheme="ckks",
         ckks_poly_modulus_degree=4096,  # 2048 slots per ciphertext
-        ckks_coeff_mod_bit_sizes=[40, 20, 20, 40],
+        ckks_coeff_mod_bit_sizes=[30, 20, 20, 30],
         ckks_global_scale_bits=20,
     )
     backend = build_crypto_backend(crypto_cfg)
