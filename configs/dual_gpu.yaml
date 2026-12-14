@@ -1,8 +1,10 @@
 # Dual-GPU preset (e.g., Kaggle GPU T4 x2)
 device: "auto"
 use_multi_gpu: true
-use_data_parallel: true
+# Keep false by default: nn.DataParallel can deadlock on Kaggle T4 x2 after
+# multi-threaded Phase 1/2 CUDA work and adds scatter/gather overhead for server_net.
+use_data_parallel: false
 
 ampere:
-  # Slightly larger server batch size gives better utilization across 2 GPUs with DataParallel
+  # Slightly larger server batch size gives better GPU utilization in Phase 3
   server_batch_size: 128

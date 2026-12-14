@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 
 from ppav.aggregation.base import DecryptedTrainingSet
 from ppav.config import AmpereConfig
@@ -43,16 +45,11 @@ class TrainingServer:
             assert dataset.hard_labels is not None
             y_tensor = torch.from_numpy(dataset.hard_labels.astype(np.int64, copy=False))
 
-        tensor_ds = TensorDataset(x_tensor, y_tensor)
-        batch_size = min(cfg.server_batch_size, max(len(tensor_ds), 1))
+        num_samples = len(x_tensor)
+        batch_size = min(cfg.server_batch_size, max(num_samples, 1))
         # Avoid BatchNorm failure if the final trailing batch has size 1 when dataset > 1
-        drop_last = len(tensor_ds) > batch_size and (len(tensor_ds) % batch_size == 1)
-        loader = DataLoader(
-            tensor_ds,
-            batch_size=batch_size,
-            shuffle=True,
-            drop_last=drop_last,
-        )
+        drop_last = num_samples > batch_size and (num_samples % batch_size == 1)
+        usable_samples = (num_samples // batch_size) * batch_size if drop_last else num_samples
 
         # Wrap with DataParallel only when we have multiple GPUs and enough batch items
         use_dp = (
@@ -65,7 +62,9 @@ class TrainingServer:
             nn.DataParallel(base_net, device_ids=gpu_ids) if use_dp else base_net
         )
         if use_dp:
-            print(f"[PPAV] Phase 3 using nn.DataParallel across GPUs: {gpu_ids}")
+            print(f"[PPAV] Phase 3 using nn.DataParallel across GPUs: {gpu_ids}", flush=True)
+        else:
+            print(f"[PPAV] Phase 3 training on single device: {device}", flush=True)
 
         optimizer = torch.optim.SGD(
             base_net.parameters(),
@@ -80,11 +79,14 @@ class TrainingServer:
 
         history: list[dict[str, float]] = []
         for epoch in range(1, cfg.server_epochs + 1):
+            t_epoch = time.perf_counter()
             epoch_loss = 0.0
             total = 0
-            for acts, targets in loader:
-                acts = acts.to(device, non_blocking=True)
-                targets = targets.to(device, non_blocking=True)
+            perm = torch.randperm(num_samples)
+            for start in range(0, usable_samples, batch_size):
+                batch_idx = perm[start : start + batch_size]
+                acts = x_tensor[batch_idx].to(device, non_blocking=True)
+                targets = y_tensor[batch_idx].to(device, non_blocking=True)
 
                 optimizer.zero_grad()
                 logits = train_model(acts)
@@ -102,7 +104,13 @@ class TrainingServer:
                 total += bs
 
             scheduler.step()
-            history.append({"epoch": float(epoch), "loss": epoch_loss / max(total, 1)})
+            avg_loss = epoch_loss / max(total, 1)
+            epoch_sec = time.perf_counter() - t_epoch
+            print(
+                f"  Server Epoch {epoch}/{cfg.server_epochs} | loss={avg_loss:.4f} | {epoch_sec:.1f}s",
+                flush=True,
+            )
+            history.append({"epoch": float(epoch), "loss": avg_loss})
 
         self.server_net = base_net
         return history
