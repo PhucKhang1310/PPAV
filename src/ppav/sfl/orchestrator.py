@@ -229,6 +229,10 @@ class AmpereSFLOrchestrator:
                 shared_state = {"anchors": anchors, "centroids": current_refs}
 
         # Final encrypted upload -> homomorphic aggregation -> Shamir threshold decryption
+        print(
+            f"[PPAV] Phase 2a: encrypting uploads for {len(uav_clients)} clients...",
+            flush=True,
+        )
         t_enc = time.perf_counter()
         uploads = [
             client.prepare_encrypted_upload(
@@ -245,11 +249,19 @@ class AmpereSFLOrchestrator:
         telemetry.total_plaintext_bytes = sum(u.plaintext_bytes for u in uploads)
         telemetry.total_upload_ciphertext_bytes += sum(u.total_bytes for u in uploads)
 
+        print(
+            f"[PPAV] Phase 2b: aggregating ciphertexts (enc took {telemetry.phase2_encrypt_sec:.2f}s)...",
+            flush=True,
+        )
         t_agg = time.perf_counter()
         encrypted_aggregate = agg_server.aggregate_encrypted_uploads(uploads, rng=rng)
         telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
         telemetry.aggregate_ciphertext_bytes += encrypted_aggregate.total_bytes
 
+        print(
+            f"[PPAV] Phase 2c: decrypting aggregate (agg took {telemetry.phase2_aggregate_sec:.2f}s)...",
+            flush=True,
+        )
         t_dec = time.perf_counter()
         decrypted_vectors = crypto.decrypt_batch_with_gate(
             encrypted_aggregate.encrypted_vectors,
