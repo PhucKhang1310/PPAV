@@ -19,10 +19,10 @@ htmlcov/
 .coverage
 
 # Datasets & experiment outputs
-data/
-outputs/
-runs/
-checkpoints/
+/data/
+/outputs/
+/runs/
+/checkpoints/
 *.pt
 *.pth
 
