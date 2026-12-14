@@ -22,6 +22,7 @@ def build_crypto_backend(cfg: CryptoConfig) -> ActivationCryptoBackend:
         return PaillierBackend(
             key_size=cfg.paillier_key_size,
             precision_bits=cfg.paillier_precision_bits,
+            num_workers=cfg.paillier_num_workers,
         )
     if scheme == "ckks":
         return CKKSBackend(

@@ -8,6 +8,7 @@ Supports both:
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 from typing import Any, Sequence
@@ -17,6 +18,18 @@ import numpy as np
 from ppav.shamir.custodian import AggregationManifest, DecryptionGate
 
 from .base import ActivationCryptoBackend, EncryptedVector, PublicContext, SecretKeyMaterial
+
+
+def _encrypt_chunk(args: tuple[int, list[float], float]) -> list[tuple[int, int]]:
+    """Worker helper for multiprocessing Paillier encryption (picklable integers only)."""
+    n, values, precision = args
+    paillier = _import_phe()
+    pub_key = paillier.PaillierPublicKey(n=n)
+    out: list[tuple[int, int]] = []
+    for val in values:
+        enc = pub_key.encrypt(val, precision=precision)
+        out.append((int(enc.ciphertext(be_secure=False)), int(enc.exponent)))
+    return out
 
 
 def _import_phe() -> Any:
@@ -47,10 +60,16 @@ class PaillierBackend(ActivationCryptoBackend):
 
     scheme = "paillier"
 
-    def __init__(self, key_size: int = 2048, precision_bits: int = 16) -> None:
+    def __init__(
+        self,
+        key_size: int = 2048,
+        precision_bits: int = 16,
+        num_workers: int = 0,
+    ) -> None:
         self.key_size = int(key_size)
         self.precision_bits = int(precision_bits)
         self.precision = 2.0 ** (-self.precision_bits)
+        self.num_workers = max(int(num_workers), 0)
 
     def keygen(self) -> tuple[PublicContext, SecretKeyMaterial]:
         paillier = _import_phe()
@@ -89,7 +108,24 @@ class PaillierBackend(ActivationCryptoBackend):
         arr = np.asarray(tensor, dtype=np.float64)
         flat = arr.reshape(-1)
         pub_key = pub_ctx.raw
-        cts = [pub_key.encrypt(float(val), precision=self.precision) for val in flat]
+        if self.num_workers > 1 and flat.size >= self.num_workers * 16:
+            paillier = _import_phe()
+            values = flat.tolist()
+            n_chunks = self.num_workers
+            chunk_size = (len(values) + n_chunks - 1) // n_chunks
+            tasks = [
+                (pub_key.n, values[i : i + chunk_size], self.precision)
+                for i in range(0, len(values), chunk_size)
+            ]
+            with ProcessPoolExecutor(max_workers=self.num_workers) as pool:
+                chunks = list(pool.map(_encrypt_chunk, tasks))
+            cts = [
+                paillier.EncryptedNumber(pub_key, raw_ct, exp)
+                for chunk in chunks
+                for raw_ct, exp in chunk
+            ]
+        else:
+            cts = [pub_key.encrypt(float(val), precision=self.precision) for val in flat]
         digest, size_bytes = _paillier_digest_and_size(cts, pub_ctx.metadata["n_bits"])
         return EncryptedVector(
             scheme=self.scheme,
