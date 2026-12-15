@@ -29,7 +29,7 @@ def _fmt_mean_std(vals: list[float], scale: float = 1.0, decimals: int = 2) -> s
     arr = np.asarray(vals, dtype=np.float64) * scale
     if len(arr) == 1:
         return f"{arr[0]:.{decimals}f}"
-    return f"{np.mean(arr):.{decimals}f} ± {np.std(arr, ddof=0):.{decimals}f}"
+    return f"{np.mean(arr):.{decimals}f} ± {np.std(arr, ddof=1):.{decimals}f}"
 
 
 def _fmt_tex_mean_std(vals: list[float], scale: float = 1.0, decimals: int = 2) -> str:
@@ -38,7 +38,18 @@ def _fmt_tex_mean_std(vals: list[float], scale: float = 1.0, decimals: int = 2) 
     arr = np.asarray(vals, dtype=np.float64) * scale
     if len(arr) == 1:
         return f"{arr[0]:.{decimals}f}"
-    return f"${np.mean(arr):.{decimals}f} \\pm {np.std(arr, ddof=0):.{decimals}f}$"
+    return f"${np.mean(arr):.{decimals}f} \\pm {np.std(arr, ddof=1):.{decimals}f}$"
+
+
+def _reconstructed_e2e_sec(r: dict[str, Any]) -> float:
+    return (
+        float(r.get("phase1_client_train_sec", 0.0))
+        + float(r.get("phase2_extract_sec", 0.0))
+        + float(r.get("phase2_encrypt_sec", 0.0))
+        + float(r.get("phase2_aggregate_sec", 0.0))
+        + float(r.get("phase2_decrypt_sec", 0.0))
+        + float(r.get("phase3_server_train_sec", 0.0))
+    )
 
 
 def _aggregate_by_tag(runs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -72,12 +83,16 @@ def _generate_tables(
         ("CIFAR-10", "B03: Ampere (Plain Concat)", "B03_ampere_plain_concat", False),
         ("CIFAR-10", "B04: Plaintext Class Proto", "B04_plain_class_proto", False),
         ("CIFAR-10", "\\textbf{B05: PPAV (CKKS Proto)}", "B05_ppav_ckks_proto", False),
+        ("CIFAR-10", "\\textbf{R1: PPAV (CKKS Packed)}", "R1_cifar10_ppav_ckks_packed", False),
+        ("CIFAR-10", "R4: SecAgg Class Proto", "R4_cifar10_secagg_class_proto", False),
         ("CIFAR-10", "B06: Paillier Class Proto", "B06_paillier_class_proto", False),
         ("CIFAR-100", "B01: Aux Classifier Only", "D1_cifar100_ppav_ckks", True),
         ("CIFAR-100", "B02: Standard FedAvg", "D1_cifar100_fedavg", False),
         ("CIFAR-100", "B03: Ampere (Plain Concat)", "D1_cifar100_ampere_plain", False),
         ("CIFAR-100", "B04: Plaintext Class Proto", "D1_cifar100_plain_proto", False),
         ("CIFAR-100", "\\textbf{B05: PPAV (CKKS Proto)}", "D1_cifar100_ppav_ckks", False),
+        ("CIFAR-100", "\\textbf{R1: PPAV (CKKS Packed)}", "R1_cifar100_ppav_ckks_packed", False),
+        ("CIFAR-100", "R4: SecAgg Class Proto", "R4_cifar100_secagg_class_proto", False),
     ]
     lines = [
         "\\begin{table}[t]",
@@ -435,9 +450,13 @@ def main() -> None:
             "p1_model_mib": r.get("phase1_model_comm_mib", 0.0),
             "upload_mib": r.get("total_upload_ciphertext_mib", 0.0),
             "total_proto_mib": r.get("total_protocol_comm_mib", 0.0),
+            "phase1_sec": r.get("phase1_client_train_sec", 0.0),
+            "extract_sec": r.get("phase2_extract_sec", 0.0),
             "crypto_sec": r.get("phase2_encrypt_sec", 0.0)
             + r.get("phase2_aggregate_sec", 0.0)
             + r.get("phase2_decrypt_sec", 0.0),
+            "server_sec": r.get("phase3_server_train_sec", 0.0),
+            "e2e_sec": _reconstructed_e2e_sec(r),
             "total_sec": r.get("total_runtime_sec", 0.0),
         }
         for r in runs
@@ -475,6 +494,7 @@ def main() -> None:
                     ],
                     1.0,
                 ),
+                "e2e_sec": _fmt_mean_std([_reconstructed_e2e_sec(x) for x in items], 1.0),
             }
         )
     _write_csv(assets_dir / "paper_aggregated_stats.csv", agg_rows)

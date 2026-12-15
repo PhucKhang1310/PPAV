@@ -76,6 +76,7 @@ def _phase1_signature(cfg: ExperimentConfig, num_classes: int) -> dict[str, Any]
         "cut_layer": int(cfg.model.cut_layer),
         "bottleneck_channels": cfg.model.bottleneck_channels,
         "aux_hidden_dim": int(cfg.model.aux_hidden_dim),
+        "aux_pool_size": int(cfg.model.aux_pool_size),
         "client_rounds": int(cfg.ampere.client_rounds),
         "client_local_epochs": int(cfg.ampere.client_local_epochs),
         "client_lr": float(cfg.ampere.client_lr),
@@ -204,6 +205,14 @@ class AmpereSFLOrchestrator:
             synthetic_samples_per_prototype=self.cfg.aggregation.synthetic_samples_per_prototype,
             min_contributors=self.cfg.shamir.min_contributors,
             min_class_contributors=self.cfg.aggregation.min_class_contributors,
+            pack_classes=(
+                self.cfg.aggregation.pack_classes if self.cfg.training_mode == "ampere" else False
+            ),
+            suppressed_class_fallback=(
+                self.cfg.ampere.suppressed_class_fallback
+                if self.cfg.training_mode == "ampere"
+                else "none"
+            ),
             contributors_per_class=contrib_map,
             min_observed_class_contributors=min_obs,
         )
@@ -268,6 +277,7 @@ class AmpereSFLOrchestrator:
         telemetry.per_class_acc = dict(eval_res["per_class_acc"])  # type: ignore[arg-type]
         telemetry.per_class_acc_std = float(eval_res["per_class_acc_std"])
         telemetry.worst_class_acc = float(eval_res["worst_class_acc"])
+        telemetry.finalize_timing_metrics()
         telemetry.total_runtime_sec = time.perf_counter() - t_start
 
         print(
@@ -283,11 +293,12 @@ class AmpereSFLOrchestrator:
         return telemetry
 
     def run(self, save_outputs: bool = True) -> ExperimentTelemetry:
-        t_start = time.perf_counter()
         set_global_seed(self.cfg.seed)
         rng = np.random.default_rng(self.cfg.seed)
 
         bundle = self._data_bundle or load_dataset_splits(self.cfg.dataset, seed=self.cfg.seed)
+        # Start timer after dataset download/loading so network I/O never skews runtime
+        t_start = time.perf_counter()
 
         if self.cfg.training_mode == "fedavg":
             return self._run_fedavg(bundle, save_outputs=save_outputs)
@@ -300,6 +311,7 @@ class AmpereSFLOrchestrator:
         # Cryptographic setup: distribute private key via Shamir's Secret Sharing
         crypto = build_crypto_backend(self.cfg.crypto)
         pub_ctx, secret_material = crypto.keygen()
+        pub_ctx.metadata["client_ids"] = list(client_ids)
         decryption_gate = build_decryption_gate(
             secret=secret_material,
             pub_ctx=pub_ctx,
@@ -359,7 +371,9 @@ class AmpereSFLOrchestrator:
         if ckpt_load_path is not None and ckpt_load_path.exists():
             print(f"[PPAV] Loading Phase 1 checkpoint from {ckpt_load_path}", flush=True)
             ckpt = torch.load(ckpt_load_path, map_location="cpu", weights_only=False)
-            saved_sig = ckpt.get("signature", {})
+            saved_sig = dict(ckpt.get("signature", {}))
+            # Backward compatibility with Phase 1 checkpoints saved before aux_pool_size existed
+            saved_sig.setdefault("aux_pool_size", 1)
             mismatches = {
                 k: (saved_sig.get(k), expected_sig[k])
                 for k in expected_sig
@@ -591,6 +605,10 @@ class AmpereSFLOrchestrator:
         server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
         telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
         telemetry.aggregation_stats = dict(server_dataset.stats)
+        if "classes_per_ciphertext" in server_dataset.stats:
+            telemetry.classes_per_ciphertext = int(server_dataset.stats["classes_per_ciphertext"])
+        if "packed_classes" in server_dataset.stats:
+            telemetry.pack_classes = bool(server_dataset.stats["packed_classes"])
         if "suppressed_classes" in server_dataset.stats:
             telemetry.suppressed_classes = [int(c) for c in server_dataset.stats["suppressed_classes"]]
         if "contributors_per_class" in server_dataset.stats:
@@ -621,7 +639,12 @@ class AmpereSFLOrchestrator:
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
 
         eval_res = train_server.evaluate_end_to_end(
-            split_model.client_net, bundle.test_loader, self.device
+            split_model.client_net,
+            bundle.test_loader,
+            self.device,
+            aux_head=split_model.aux_head,
+            suppressed_classes=telemetry.suppressed_classes,
+            fallback_mode=self.cfg.ampere.suppressed_class_fallback,
         )
         telemetry.final_test_acc = float(eval_res["accuracy"])
         telemetry.final_test_loss = float(eval_res["loss"])
@@ -630,6 +653,7 @@ class AmpereSFLOrchestrator:
         telemetry.per_class_acc_std = float(eval_res["per_class_acc_std"])
         telemetry.worst_class_acc = float(eval_res["worst_class_acc"])
         telemetry.server_gain_acc = telemetry.final_test_acc - telemetry.phase1_aux_test_acc
+        telemetry.finalize_timing_metrics()
         telemetry.total_runtime_sec = time.perf_counter() - t_start
 
         print(

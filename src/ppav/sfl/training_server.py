@@ -161,10 +161,22 @@ class TrainingServer:
         client_net: nn.Module,
         test_loader: DataLoader,
         device: torch.device,
+        aux_head: nn.Module | None = None,
+        suppressed_classes: list[int] | None = None,
+        fallback_mode: str = "none",
     ) -> dict[str, float | dict[str, float]]:
-        """Evaluate full split model (`client_net -> server_net`) on the test set."""
+        """Evaluate full split model (`client_net -> server_net`), with optional aux fallback."""
         client_net.to(device).eval()
         self.server_net.to(device).eval()
+        use_fallback = (
+            aux_head is not None
+            and bool(suppressed_classes)
+            and fallback_mode in {"aux_probs", "aux_logits"}
+        )
+        sup_set = sorted(set(int(c) for c in (suppressed_classes or [])))
+        cov_set = [c for c in range(self.num_classes) if c not in sup_set]
+        if use_fallback and aux_head is not None:
+            aux_head.to(device).eval()
 
         criterion = nn.CrossEntropyLoss(reduction="sum")
         total_loss = 0.0
@@ -177,8 +189,34 @@ class TrainingServer:
 
             feats = client_net(images)
             logits = self.server_net(feats)
-            total_loss += float(criterion(logits, targets).item())
-            all_preds.append(logits.argmax(dim=1).detach().cpu().numpy())
+
+            if use_fallback and aux_head is not None:
+                aux_logits = aux_head(feats)
+                if fallback_mode == "aux_probs":
+                    p_aux = F.softmax(aux_logits, dim=1)
+                    probs = torch.zeros_like(p_aux)
+                    sup_idx = torch.tensor(sup_set, device=device, dtype=torch.long)
+                    probs[:, sup_idx] = p_aux[:, sup_idx]
+                    if cov_set:
+                        cov_idx = torch.tensor(cov_set, device=device, dtype=torch.long)
+                        p_srv_cov = F.softmax(logits[:, cov_idx], dim=1)
+                        sup_mass = p_aux[:, sup_idx].sum(dim=1, keepdim=True)
+                        probs[:, cov_idx] = (1.0 - sup_mass) * p_srv_cov
+                    log_probs = torch.log(probs.clamp(min=1e-12))
+                    total_loss += float(F.nll_loss(log_probs, targets, reduction="sum").item())
+                    preds = probs.argmax(dim=1)
+                else:
+                    # aux_logits: stitch aux_head logits directly for suppressed classes
+                    hyb_logits = logits.clone()
+                    sup_idx = torch.tensor(sup_set, device=device, dtype=torch.long)
+                    hyb_logits[:, sup_idx] = aux_logits[:, sup_idx]
+                    total_loss += float(criterion(hyb_logits, targets).item())
+                    preds = hyb_logits.argmax(dim=1)
+            else:
+                total_loss += float(criterion(logits, targets).item())
+                preds = logits.argmax(dim=1)
+
+            all_preds.append(preds.detach().cpu().numpy())
             all_targets.append(targets.detach().cpu().numpy())
 
         return self._summarize_predictions(all_preds, all_targets, total_loss, self.num_classes)

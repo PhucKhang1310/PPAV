@@ -63,6 +63,21 @@ class PlaintextBackend(ActivationCryptoBackend):
             digest=digest_bytes(raw_bytes),
         )
 
+    def mul_plain(
+        self, a: EncryptedVector, mask: np.ndarray, pub_ctx: PublicContext
+    ) -> EncryptedVector:
+        m = np.asarray(mask, dtype=np.float32).reshape(a.shape)
+        res = (a.payload * m).astype(np.float32, copy=False)
+        raw_bytes = res.tobytes()
+        return EncryptedVector(
+            scheme=self.scheme,
+            shape=a.shape,
+            num_elements=a.num_elements,
+            payload=res,
+            size_bytes=len(raw_bytes),
+            digest=digest_bytes(raw_bytes),
+        )
+
     def decrypt_tensor_from_key_bytes(
         self, ct: EncryptedVector, secret_bytes: bytes, pub_ctx: PublicContext
     ) -> np.ndarray:

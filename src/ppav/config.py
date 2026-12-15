@@ -28,6 +28,7 @@ class ModelConfig:
     cut_layer: int = 2  # 1, 2, or 3
     bottleneck_channels: int | None = None
     aux_hidden_dim: int = 128
+    aux_pool_size: int = 1  # Spatial output size of AdaptiveAvgPool2d in aux head
 
 
 @dataclass
@@ -42,11 +43,12 @@ class AmpereConfig:
     server_lr: float = 0.01
     server_momentum: float = 0.9
     server_weight_decay: float = 5.0e-4
+    suppressed_class_fallback: str = "none"  # "none" | "aux_probs" | "aux_logits"
 
 
 @dataclass
 class CryptoConfig:
-    scheme: str = "none"  # "none" | "paillier" | "ckks"
+    scheme: str = "none"  # "none" | "paillier" | "ckks" | "secagg"
     paillier_key_size: int = 2048
     paillier_precision_bits: int = 16
     paillier_num_workers: int = 0
@@ -74,6 +76,7 @@ class AggregationConfig:
     estimate_variance: bool = True
     synthetic_samples_per_prototype: int = 20
     min_class_contributors: int = 1
+    pack_classes: bool = False
     mixup_num_samples: int = 1000
     mixup_group_size: int = 3
     mixup_dirichlet_alpha: float = 1.0
@@ -111,7 +114,13 @@ class ExperimentConfig:
             raise ValueError(f"Unsupported backbone: {self.model.backbone}")
         if self.model.cut_layer not in {1, 2, 3}:
             raise ValueError("model.cut_layer must be 1, 2, or 3")
-        if self.crypto.scheme not in {"none", "paillier", "ckks"}:
+        if self.model.aux_pool_size < 1:
+            raise ValueError("model.aux_pool_size must be >= 1")
+        if self.ampere.suppressed_class_fallback not in {"none", "aux_probs", "aux_logits"}:
+            raise ValueError(
+                f"Unsupported ampere.suppressed_class_fallback: {self.ampere.suppressed_class_fallback}"
+            )
+        if self.crypto.scheme not in {"none", "paillier", "ckks", "secagg"}:
             raise ValueError(f"Unsupported crypto.scheme: {self.crypto.scheme}")
         if self.aggregation.method not in {"concat", "class_proto", "multi_proto", "mixup"}:
             raise ValueError(f"Unsupported aggregation.method: {self.aggregation.method}")

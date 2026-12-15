@@ -11,6 +11,7 @@ from .base import ActivationCryptoBackend, PublicContext, SecretKeyMaterial
 from .ckks_backend import CKKSBackend
 from .paillier_backend import PaillierBackend
 from .plaintext import PlaintextBackend
+from .secagg_backend import SecAggBackend
 
 
 def build_crypto_backend(cfg: CryptoConfig) -> ActivationCryptoBackend:
@@ -18,6 +19,8 @@ def build_crypto_backend(cfg: CryptoConfig) -> ActivationCryptoBackend:
     scheme = cfg.scheme.lower()
     if scheme == "none":
         return PlaintextBackend()
+    if scheme == "secagg":
+        return SecAggBackend()
     if scheme == "paillier":
         return PaillierBackend(
             key_size=cfg.paillier_key_size,

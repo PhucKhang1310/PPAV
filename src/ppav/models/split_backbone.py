@@ -152,6 +152,7 @@ def build_split_model(
         in_channels=in_channels,
         num_classes=num_classes,
         hidden_dim=cfg.aux_hidden_dim,
+        pool_size=cfg.aux_pool_size,
     )
 
     return SplitModelPair(

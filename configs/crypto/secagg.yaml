@@ -1,0 +1,8 @@
+crypto:
+  scheme: "secagg"
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "key_split"
+  min_contributors: 3

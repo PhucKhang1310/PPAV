@@ -18,12 +18,15 @@ class AmpereAuxHead(nn.Module):
         in_channels: int,
         num_classes: int = 10,
         hidden_dim: int = 128,
+        pool_size: int = 1,
     ) -> None:
         super().__init__()
+        p = max(int(pool_size), 1)
+        flat_dim = in_channels * p * p
         self.net = nn.Sequential(
-            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.AdaptiveAvgPool2d((p, p)),
             nn.Flatten(),
-            nn.Linear(in_channels, hidden_dim),
+            nn.Linear(flat_dim, hidden_dim),
             nn.ReLU(inplace=True),
             nn.Linear(hidden_dim, num_classes),
         )

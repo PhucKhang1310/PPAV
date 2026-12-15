@@ -54,6 +54,16 @@ class ActivationCryptoBackend(ABC):
     def encrypt_tensor(self, tensor: np.ndarray, pub_ctx: PublicContext) -> EncryptedVector:
         """Encrypt a float32/float64 numpy tensor using only the public context."""
 
+    def encrypt_tensor_for_client(
+        self,
+        tensor: np.ndarray,
+        pub_ctx: PublicContext,
+        client_id: str,
+        tag: str,
+    ) -> EncryptedVector:
+        """Encrypt a tensor with optional client/tag context (used by pairwise-masked SecAgg)."""
+        return self.encrypt_tensor(tensor, pub_ctx)
+
     @abstractmethod
     def add(
         self, a: EncryptedVector, b: EncryptedVector, pub_ctx: PublicContext
@@ -65,6 +75,12 @@ class ActivationCryptoBackend(ABC):
         self, a: EncryptedVector, scalar: float, pub_ctx: PublicContext
     ) -> EncryptedVector:
         """Homomorphically multiply an encrypted tensor by a plaintext scalar."""
+
+    def mul_plain(
+        self, a: EncryptedVector, mask: np.ndarray, pub_ctx: PublicContext
+    ) -> EncryptedVector:
+        """Element-wise homomorphic multiplication by a plaintext tensor of matching shape."""
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement mul_plain().")
 
     @abstractmethod
     def decrypt_tensor_from_key_bytes(

@@ -48,6 +48,9 @@ class ExperimentTelemetry:
     synthetic_samples_per_prototype: int = 20
     min_contributors: int = 3
     min_class_contributors: int = 1
+    pack_classes: bool = False
+    classes_per_ciphertext: int = 1
+    suppressed_class_fallback: str = "none"
     phase1_reused_checkpoint: bool = False
 
     # Timing breakdown (seconds)
@@ -56,7 +59,9 @@ class ExperimentTelemetry:
     phase2_encrypt_sec: float = 0.0
     phase2_aggregate_sec: float = 0.0
     phase2_decrypt_sec: float = 0.0
+    crypto_total_sec: float = 0.0
     phase3_server_train_sec: float = 0.0
+    reconstructed_e2e_sec: float = 0.0
     total_runtime_sec: float = 0.0
 
     # Communication metrics (bytes & MiB)
@@ -106,6 +111,17 @@ class ExperimentTelemetry:
                 self.total_upload_ciphertext_bytes / self.total_plaintext_bytes
             )
         self.total_protocol_comm_mib = self.phase1_model_comm_mib + self.total_upload_ciphertext_mib
+
+    def finalize_timing_metrics(self) -> None:
+        self.crypto_total_sec = (
+            self.phase2_encrypt_sec + self.phase2_aggregate_sec + self.phase2_decrypt_sec
+        )
+        self.reconstructed_e2e_sec = (
+            self.phase1_client_train_sec
+            + self.phase2_extract_sec
+            + self.crypto_total_sec
+            + self.phase3_server_train_sec
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -189,6 +205,9 @@ def save_run_artifacts(
         "min_class_contrib_cfg": telemetry.min_class_contributors,
         "min_obs_class_contrib": telemetry.min_observed_class_contributors,
         "suppressed_classes": len(telemetry.suppressed_classes),
+        "pack_classes": int(telemetry.pack_classes),
+        "classes_per_ct": telemetry.classes_per_ciphertext,
+        "suppressed_fallback": telemetry.suppressed_class_fallback,
         "reused_p1_ckpt": int(telemetry.phase1_reused_checkpoint),
         "aux_acc": f"{telemetry.phase1_aux_test_acc:.4f}",
         "aux_macro_f1": f"{telemetry.phase1_aux_macro_f1:.4f}",
@@ -203,9 +222,14 @@ def save_run_artifacts(
         "upload_mib": f"{telemetry.total_upload_ciphertext_mib:.3f}",
         "total_proto_mib": f"{telemetry.total_protocol_comm_mib:.3f}",
         "comm_ratio": f"{telemetry.comm_ratio_vs_plaintext:.3f}",
+        "phase1_sec": f"{telemetry.phase1_client_train_sec:.2f}",
+        "extract_sec": f"{telemetry.phase2_extract_sec:.2f}",
         "enc_sec": f"{telemetry.phase2_encrypt_sec:.2f}",
         "agg_sec": f"{telemetry.phase2_aggregate_sec:.2f}",
         "dec_sec": f"{telemetry.phase2_decrypt_sec:.2f}",
+        "crypto_sec": f"{telemetry.crypto_total_sec:.2f}",
+        "server_sec": f"{telemetry.phase3_server_train_sec:.2f}",
+        "e2e_sec": f"{telemetry.reconstructed_e2e_sec:.2f}",
         "total_sec": f"{telemetry.total_runtime_sec:.2f}",
     }
     _append_csv_row_safe(summary_csv, row)

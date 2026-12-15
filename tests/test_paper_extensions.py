@@ -208,3 +208,211 @@ def test_class_proto_all_suppressed_raises() -> None:
     )
     with pytest.raises(PolicyViolationError):
         agg.server_aggregate([upload], crypto, pub_ctx, rng)
+
+
+def test_cross_class_packing_and_homomorphic_suppression() -> None:
+    from ppav.crypto.registry import build_crypto_backend
+    from ppav.shamir.custodian import DecryptionGate
+
+    rng = np.random.default_rng(123)
+    client_ids = ["uav_0", "uav_1", "uav_2"]
+    auth = DecryptionGate.generate_client_auth_keys(client_ids)
+    crypto = build_crypto_backend(CryptoConfig(scheme="none"))
+    pub_ctx, secret = crypto.keygen()
+    # Simulate 4,096 CKKS slots with 8-element activations -> 4 classes packed in 1 ct
+    pub_ctx.metadata["slot_count"] = 32
+    act_shape = (2, 2, 2)  # 8 dims -> 32 // 8 = 4 classes per ciphertext
+
+    # Class 0 appears ONLY in uav_0; classes 1..5 appear in all 3 clients
+    per_client: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    all_x, all_y = [], []
+    for idx, cid in enumerate(client_ids):
+        cls_list = [0, 1, 2, 3, 4, 5] if idx == 0 else [1, 2, 3, 4, 5]
+        labels = np.repeat(np.array(cls_list, dtype=np.int64), 2)
+        acts = np.stack(
+            [rng.normal(loc=float(y) + 1.0, scale=0.1, size=act_shape).astype(np.float32) for y in labels],
+            axis=0,
+        )
+        per_client[cid] = (acts, labels)
+        all_x.append(acts)
+        all_y.append(labels)
+    cat_x = np.concatenate(all_x, axis=0)
+    cat_y = np.concatenate(all_y, axis=0)
+
+    agg = ClassProtoAggregator(
+        num_classes=6,
+        estimate_variance=True,
+        synthetic_samples_per_prototype=0,
+        min_class_contributors=3,
+        pack_classes=True,
+    )
+    uploads = [
+        agg.client_prepare(cid, *per_client[cid], crypto, pub_ctx, auth[cid], rng)
+        for cid in client_ids
+    ]
+    # 6 classes packed 4 per ct -> 2 groups x 2 moments = 4 vectors per client
+    assert len(uploads[0].payload["packed_sums"]) == 2
+    enc_agg = agg.server_aggregate(uploads, crypto, pub_ctx, rng)
+    assert enc_agg.metadata["packed"] is True
+    assert enc_agg.metadata["suppressed_classes"] == [0]
+
+    dec = crypto.decrypt_batch_from_key_bytes(enc_agg.encrypted_vectors, secret.serialized, pub_ctx)
+    # Slot 0 (suppressed class 0) in group 0 must be cryptographically zeroed BEFORE decryption
+    np.testing.assert_allclose(dec[0][0], np.zeros(act_shape, dtype=np.float32), atol=1e-6)
+
+    ds = agg.post_decrypt(dec, enc_agg, rng)
+    assert ds.hard_labels is not None
+    assert sorted(ds.hard_labels.tolist()) == [1, 2, 3, 4, 5]
+    for pos, cls in enumerate(ds.hard_labels.tolist()):
+        np.testing.assert_allclose(ds.activations[pos], np.mean(cat_x[cat_y == cls], axis=0), atol=1e-4)
+
+
+def test_cross_class_packing_with_ckks() -> None:
+    pytest.importorskip("tenseal")
+    from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
+    from ppav.shamir.custodian import DecryptionGate
+
+    rng = np.random.default_rng(7)
+    client_ids = ["uav_0", "uav_1", "uav_2"]
+    auth = DecryptionGate.generate_client_auth_keys(client_ids)
+    crypto = build_crypto_backend(
+        CryptoConfig(
+            scheme="ckks",
+            ckks_poly_modulus_degree=4096,
+            ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
+            ckks_global_scale_bits=40,
+        )
+    )
+    pub_ctx, secret = crypto.keygen()
+    gate = build_decryption_gate(
+        secret, pub_ctx, ShamirConfig(enabled=True, num_custodians=3, threshold=2, min_contributors=3), auth
+    )
+
+    act_shape = (16, 4, 4)  # 256 dims -> 2048 // 256 = 8 classes/ct
+    agg_unpacked = ClassProtoAggregator(num_classes=6, synthetic_samples_per_prototype=0, pack_classes=False)
+    agg_packed = ClassProtoAggregator(num_classes=6, synthetic_samples_per_prototype=0, pack_classes=True)
+
+    per_client = {}
+    for cid in client_ids:
+        lbls = np.repeat(np.arange(6, dtype=np.int64), 2)
+        acts = rng.normal(loc=1.0, scale=0.3, size=(len(lbls), *act_shape)).astype(np.float32)
+        per_client[cid] = (acts, lbls)
+
+    up_unp = [agg_unpacked.client_prepare(c, *per_client[c], crypto, pub_ctx, auth[c], rng) for c in client_ids]
+    up_pck = [agg_packed.client_prepare(c, *per_client[c], crypto, pub_ctx, auth[c], rng) for c in client_ids]
+    assert sum(u.total_bytes for u in up_pck) < sum(u.total_bytes for u in up_unp) / 3.0
+
+    enc_agg = agg_packed.server_aggregate(up_pck, crypto, pub_ctx, rng)
+    dec = crypto.decrypt_batch_with_gate(enc_agg.encrypted_vectors, pub_ctx=pub_ctx, gate=gate, manifest=enc_agg.manifest)
+    ds = agg_packed.post_decrypt(dec, enc_agg, rng)
+    assert ds.stats["packed_classes"] is True
+    assert ds.stats["num_prototypes"] == 6
+
+
+def test_secagg_pairwise_mask_cancellation_noniid() -> None:
+    from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
+    from ppav.shamir.custodian import DecryptionGate
+
+    rng = np.random.default_rng(19)
+    client_ids = ["uav_0", "uav_1", "uav_2"]
+    auth = DecryptionGate.generate_client_auth_keys(client_ids)
+    crypto = build_crypto_backend(CryptoConfig(scheme="secagg"))
+    pub_ctx, secret = crypto.keygen()
+    pub_ctx.metadata["client_ids"] = list(client_ids)
+    gate = build_decryption_gate(
+        secret, pub_ctx, ShamirConfig(enabled=True, num_custodians=3, threshold=2, min_contributors=3), auth
+    )
+
+    act_shape = (2, 2, 2)
+    # Deliberately omit class 0 on uav_2 to verify non-IID mask cancellation
+    per_client = {
+        "uav_0": (rng.normal(2.0, 0.2, (4, *act_shape)).astype(np.float32), np.array([0, 0, 1, 1])),
+        "uav_1": (rng.normal(1.0, 0.2, (4, *act_shape)).astype(np.float32), np.array([0, 0, 1, 1])),
+        "uav_2": (rng.normal(0.5, 0.2, (2, *act_shape)).astype(np.float32), np.array([1, 1])),
+    }
+    agg = ClassProtoAggregator(num_classes=2, estimate_variance=True, synthetic_samples_per_prototype=0)
+    uploads = [
+        agg.client_prepare(cid, *per_client[cid], crypto, pub_ctx, auth[cid], rng)
+        for cid in client_ids
+    ]
+    # Individual masked upload must NOT equal plaintext sum
+    raw_u0_cls0 = np.sum(per_client["uav_0"][0][:2], axis=0)
+    decoded_u0_only = crypto.decrypt_tensor_from_key_bytes(uploads[0].payload["sums"][0], b"", pub_ctx)
+    assert float(np.linalg.norm(decoded_u0_only - raw_u0_cls0)) > 1e3
+
+    enc_agg = agg.server_aggregate(uploads, crypto, pub_ctx, rng)
+    dec = crypto.decrypt_batch_with_gate(enc_agg.encrypted_vectors, pub_ctx=pub_ctx, gate=gate, manifest=enc_agg.manifest)
+    ds = agg.post_decrypt(dec, enc_agg, rng)
+    expected_c0 = np.mean(np.concatenate([per_client["uav_0"][0][:2], per_client["uav_1"][0][:2]], axis=0), axis=0)
+    np.testing.assert_allclose(ds.activations[0], expected_c0, atol=1e-4)
+
+
+def test_suppressed_class_aux_fallback_and_aux_pool_size(tmp_path: Path) -> None:
+    bundle = _make_offline_bundle(num_clients=3, num_classes=4)
+    # Remove class 0 from uav_1 and uav_2 so class 0 has only 1 contributor
+    for cid in ("uav_1", "uav_2"):
+        x = torch.randn(12, 3, 32, 32)
+        y = torch.tensor([1, 2, 3] * 4, dtype=torch.long)
+        ds = TensorDataset(x, y)
+        bundle.client_train_loaders[cid] = DataLoader(ds, batch_size=6, shuffle=True)
+        bundle.client_extract_loaders[cid] = DataLoader(ds, batch_size=6, shuffle=False)
+        bundle.partition_summary[cid] = {0: 0, 1: 4, 2: 4, 3: 4}
+
+    cfg = ExperimentConfig(
+        seed=42,
+        device="cpu",
+        output_dir=str(tmp_path / "runs"),
+        dataset=DatasetConfig(num_classes=4, num_clients=3, batch_size=6, num_workers=0),
+        model=ModelConfig(
+            backbone="resnet18", cut_layer=3, bottleneck_channels=8, aux_hidden_dim=64, aux_pool_size=2
+        ),
+        ampere=AmpereConfig(
+            client_rounds=1,
+            client_local_epochs=1,
+            server_epochs=1,
+            server_batch_size=6,
+            suppressed_class_fallback="aux_probs",
+        ),
+        crypto=CryptoConfig(scheme="none"),
+        shamir=ShamirConfig(enabled=True, num_custodians=3, threshold=2, min_contributors=3),
+        aggregation=AggregationConfig(
+            method="class_proto",
+            synthetic_samples_per_prototype=2,
+            min_class_contributors=3,
+        ),
+    )
+    t = AmpereSFLOrchestrator(cfg, data_bundle=bundle).run(save_outputs=True)
+    assert t.suppressed_classes == [0]
+    assert t.suppressed_class_fallback == "aux_probs"
+    assert t.reconstructed_e2e_sec >= t.phase1_client_train_sec
+
+
+def test_remaining_suites_plan_generation() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_paper_suite  # type: ignore[import-not-found]
+
+    plan = run_paper_suite.build_experiment_plan(
+        suites=["r1_pack", "r2_c100_synth", "r2_c100_diag", "r3_fallback", "r4_secagg", "r5_paillier"],
+        seeds=[42, 43, 44],
+        paillier_workers=8,
+        skip_paillier=False,
+        include_fedavg_noniid=False,
+        cifar100_rounds=10,
+        cifar100_pilot=False,
+    )
+    tags = {spec.tag for spec in plan}
+    assert "R1_cifar10_ppav_ckks_packed" in tags
+    assert "R1_cifar100_ppav_ckks_packed" in tags
+    assert "R1_scale_n20_ppav_ckks_packed" in tags
+    assert "R2_cifar100_ckks_packed_synth50" in tags
+    assert "R2_cifar100_ckks_packed_synth100" in tags
+    assert "R2_cifar100_ckks_packed_synth200" in tags
+    assert "R2_cifar100_ckks_packed_synth300" in tags
+    assert "R2_cifar100_auxp2_ppav_ckks_packed_synth200" in tags
+    assert "R3_alpha0.1_strict_k3_aux_fallback" in tags
+    assert "R4_cifar10_secagg_class_proto" in tags
+    assert "R4_cifar100_secagg_class_proto" in tags
+    assert "B06_paillier_class_proto" in tags

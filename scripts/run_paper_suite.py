@@ -13,6 +13,17 @@ Suites available via `--suites`:
         reusing p1 Phase 1 checkpoints.
   - e2: Client Scalability / Stability Suite (num_clients in {10, 20}, CIFAR-10 alpha=0.5,
         B01/B03/B05 with Phase 1 checkpoint reuse).
+  - r1_pack: Cross-Class CKKS SIMD Packing (4 classes/ciphertext) on CIFAR-10, CIFAR-100,
+             N=10, and N=20 reusing existing Phase 1 checkpoints.
+  - r2_c100_synth: CIFAR-100 synthetic sample sweep (synth in {50, 100, 200, 300}) reusing
+                   existing CIFAR-100 Phase 1 checkpoints with packed CKKS.
+  - r2_c100_diag: CIFAR-100 root-cause diagnostic testing spatial aux pooling (aux_pool_size=2,
+                  aux_hidden_dim=256) to isolate the 16-scalar aux pooling bottleneck.
+  - r3_fallback: Privacy-policy auxiliary fallback (aux_probs) for suppressed classes under
+                 Dirichlet alpha=0.1 with min_class_contributors=3 (reuses H01 checkpoints).
+  - r4_secagg: Mask-based Secure Aggregation (SecAgg) baseline on CIFAR-10 & CIFAR-100.
+  - r5_paillier: Standalone B06 Threshold Paillier baseline (3 seeds, reuses p1 checkpoints).
+  - r6_privacy_multi: Multi-seed privacy & feature-inversion benchmark (seeds 42, 43, 44).
 """
 
 from __future__ import annotations
@@ -391,6 +402,206 @@ def build_experiment_plan(
                     )
                 )
 
+    # ------------------------------------------------------------------
+    # R1: Cross-Class CKKS SIMD Packing (reuses existing Phase 1 ckpts)
+    # ------------------------------------------------------------------
+    if "r1_pack" in suites:
+        for seed in seeds:
+            # CIFAR-10 (N=5, alpha=0.5)
+            plan.append(
+                RunSpec(
+                    suite="r1_pack",
+                    tag="R1_cifar10_ppav_ckks_packed",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+            # CIFAR-100 (N=5, alpha=0.5)
+            plan.append(
+                RunSpec(
+                    suite="r1_pack",
+                    tag="R1_cifar100_ppav_ckks_packed",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                    ],
+                    ckpt_key=f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}",
+                )
+            )
+            # Scalability N=10 and N=20
+            for num_clients in (10, 20):
+                plan.append(
+                    RunSpec(
+                        suite="r1_pack",
+                        tag=f"R1_scale_n{num_clients}_ppav_ckks_packed",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            f"dataset.num_clients={num_clients}",
+                            "aggregation.pack_classes=true",
+                            "aggregation.synthetic_samples_per_prototype=50",
+                        ],
+                        ckpt_key=f"cifar10_dir0.5_n{num_clients}_cut3_bn16_r10_s{seed}",
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # R2a: CIFAR-100 Synthetic Sample Sweep (synth = 50, 100, 200, 300)
+    # ------------------------------------------------------------------
+    if "r2_c100_synth" in suites:
+        c100_base = [
+            "dataset.name=cifar100",
+            "dataset.num_classes=100",
+            f"ampere.client_rounds={cifar100_rounds}",
+            "aggregation.pack_classes=true",
+        ]
+        for seed in seeds:
+            ck = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            for synth in (50, 100, 200, 300):
+                plan.append(
+                    RunSpec(
+                        suite="r2_c100_synth",
+                        tag=f"R2_cifar100_ckks_packed_synth{synth}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=c100_base
+                        + [f"aggregation.synthetic_samples_per_prototype={synth}"],
+                        ckpt_key=ck,
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # R2b: CIFAR-100 Root-Cause Diagnostic (spatial aux_pool_size=2)
+    # ------------------------------------------------------------------
+    if "r2_c100_diag" in suites:
+        diag_base = [
+            "dataset.name=cifar100",
+            "dataset.num_classes=100",
+            f"ampere.client_rounds={cifar100_rounds}",
+            "model.aux_pool_size=2",
+            "model.aux_hidden_dim=256",
+        ]
+        for seed in seeds:
+            ck = f"cifar100_dir0.5_n5_cut3_bn16_auxp2_h256_r{cifar100_rounds}_s{seed}"
+            plan.append(
+                RunSpec(
+                    suite="r2_c100_diag",
+                    tag="R2_cifar100_auxp2_ppav_ckks_packed_synth200",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=diag_base
+                    + [
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=200",
+                    ],
+                    ckpt_key=ck,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="r2_c100_diag",
+                    tag="R2_cifar100_auxp2_ampere_plain",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=diag_base + ["aggregation.max_activations_per_client=null"],
+                    ckpt_key=ck,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # R3: Privacy-Policy Aux Fallback under Dirichlet alpha=0.1 (k_min=3)
+    # ------------------------------------------------------------------
+    if "r3_fallback" in suites:
+        for seed in seeds:
+            ck = f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}"
+            plan.append(
+                RunSpec(
+                    suite="r3_fallback",
+                    tag="R3_alpha0.1_strict_k3_aux_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # R4: Mask-Based Secure Aggregation (SecAgg) Baseline
+    # ------------------------------------------------------------------
+    if "r4_secagg" in suites:
+        for seed in seeds:
+            plan.append(
+                RunSpec(
+                    suite="r4_secagg",
+                    tag="R4_cifar10_secagg_class_proto",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=["aggregation.synthetic_samples_per_prototype=50"],
+                    ckpt_key=f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="r4_secagg",
+                    tag="R4_cifar100_secagg_class_proto",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # R5: Standalone B06 Threshold Paillier (reuses p1 Phase 1 ckpts)
+    # ------------------------------------------------------------------
+    if "r5_paillier" in suites and not skip_paillier:
+        for seed in seeds:
+            plan.append(
+                RunSpec(
+                    suite="r5_paillier",
+                    tag="B06_paillier_class_proto",
+                    seed=seed,
+                    crypto_cfg="paillier",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        f"crypto.paillier_num_workers={paillier_workers}",
+                    ],
+                    ckpt_key=f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+
     return plan
 
 
@@ -402,8 +613,22 @@ def main() -> None:
         "--suites",
         nargs="+",
         default=["p1", "e1", "p2", "p3", "e2", "p4"],
-        choices=["p1", "p2", "p3", "p4", "e1", "e2"],
-        help="Experiment suites to run (default: all suites in recommended order).",
+        choices=[
+            "p1",
+            "p2",
+            "p3",
+            "p4",
+            "e1",
+            "e2",
+            "r1_pack",
+            "r2_c100_synth",
+            "r2_c100_diag",
+            "r3_fallback",
+            "r4_secagg",
+            "r5_paillier",
+            "r6_privacy_multi",
+        ],
+        help="Experiment suites to run (default: original p1..p4 + e1, e2; add r1..r6 for follow-ups).",
     )
     parser.add_argument(
         "--base-configs",
@@ -547,23 +772,35 @@ def main() -> None:
                 raise
 
     # ------------------------------------------------------------------
-    # Priority 4: Privacy & Feature Inversion Evaluation (P01-P04)
+    # Priority 4 / R6: Privacy & Feature Inversion Evaluation (P01-P04)
     # ------------------------------------------------------------------
-    if "p4" in args.suites:
-        priv_json = out_dir / "privacy_eval.json"
-        priv_fig = out_dir / "privacy_reconstructions.png"
-        priv_seed = args.seeds[0]
-        p1_ckpt = _ckpt_path(out_dir, f"cifar10_dir0.5_n5_cut3_bn16_r10_s{priv_seed}")
-        if args.dry_run:
-            print(
-                f"[P4] Would run privacy evaluation (P01-P04) using checkpoint {p1_ckpt} -> {priv_json}"
+    if "p4" in args.suites or "r6_privacy_multi" in args.suites:
+        priv_seeds = list(args.seeds) if "r6_privacy_multi" in args.suites else [args.seeds[0]]
+        per_seed_reports: list[dict[str, Any]] = []
+        for priv_seed in priv_seeds:
+            is_single = len(priv_seeds) == 1 and "r6_privacy_multi" not in args.suites
+            priv_json = out_dir / (
+                "privacy_eval.json" if is_single else f"privacy_eval_s{priv_seed}.json"
             )
-        elif not args.no_resume and priv_json.exists():
-            print(f"[P4] SKIP (done): {priv_json} already exists.")
-        else:
+            priv_fig = out_dir / (
+                "privacy_reconstructions.png"
+                if is_single
+                else f"privacy_reconstructions_s{priv_seed}.png"
+            )
+            p1_ckpt = _ckpt_path(out_dir, f"cifar10_dir0.5_n5_cut3_bn16_r10_s{priv_seed}")
+            if args.dry_run:
+                print(
+                    f"[P4] Would run privacy evaluation (seed={priv_seed}) using {p1_ckpt} -> {priv_json}"
+                )
+                continue
+            if not args.no_resume and priv_json.exists():
+                print(f"[P4] SKIP (done): {priv_json} already exists.")
+                with priv_json.open("r", encoding="utf-8") as fh:
+                    per_seed_reports.append(json.load(fh))
+                continue
             if not p1_ckpt.exists():
                 raise FileNotFoundError(
-                    f"Suite p4 requires Phase 1 checkpoint {p1_ckpt}. Run suite p1 first."
+                    f"Privacy suite requires Phase 1 checkpoint {p1_ckpt}. Run suite p1 first."
                 )
             cfg_paths = [
                 *(Path(p) for p in args.base_configs),
@@ -584,10 +821,39 @@ def main() -> None:
                 whitebox_refine_steps=args.privacy_refine_steps,
                 save_visual_path=priv_fig,
             )
+            report["seed"] = priv_seed
             priv_json.parent.mkdir(parents=True, exist_ok=True)
             with priv_json.open("w", encoding="utf-8") as fh:
                 json.dump(report, fh, indent=2)
+            per_seed_reports.append(report)
             print(f"[P4] Saved privacy evaluation report to {priv_json}")
+
+        if "r6_privacy_multi" in args.suites and not args.dry_run and per_seed_reports:
+            import numpy as _np
+
+            agg_regimes: dict[str, Any] = {}
+            for reg_key in per_seed_reports[0]["regimes"].keys():
+                psnr_means = [r["regimes"][reg_key]["psnr_db"]["mean"] for r in per_seed_reports]
+                ssim_means = [r["regimes"][reg_key]["ssim"]["mean"] for r in per_seed_reports]
+                ddof = 1 if len(per_seed_reports) > 1 else 0
+                agg_regimes[reg_key] = {
+                    "psnr_db_mean_across_seeds": float(_np.mean(psnr_means)),
+                    "psnr_db_sd_across_seeds": float(_np.std(psnr_means, ddof=ddof)),
+                    "ssim_mean_across_seeds": float(_np.mean(ssim_means)),
+                    "ssim_sd_across_seeds": float(_np.std(ssim_means, ddof=ddof)),
+                }
+            multi_path = out_dir / "privacy_eval_multiseed.json"
+            with multi_path.open("w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "seeds": priv_seeds,
+                        "regimes": agg_regimes,
+                        "per_seed": per_seed_reports,
+                    },
+                    fh,
+                    indent=2,
+                )
+            print(f"[P4] Saved multi-seed privacy summary to {multi_path}")
 
 
 if __name__ == "__main__":
