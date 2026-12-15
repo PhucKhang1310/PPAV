@@ -1,10 +1,11 @@
-"""CIFAR-10 dataset loader with separate train/extract/test transforms for Ampere SFL."""
+"""CIFAR-10 and CIFAR-100 dataset loaders with separate train/extract/test transforms."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
+import torch
 from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
@@ -15,9 +16,33 @@ from .partition import compute_partition_summary, partition_dirichlet, partition
 CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
 CIFAR10_STD = (0.2023, 0.1994, 0.2010)
 
+CIFAR100_MEAN = (0.5071, 0.4867, 0.4408)
+CIFAR100_STD = (0.2675, 0.2565, 0.2561)
+
+
+def get_dataset_normalization(dataset_name: str) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return channel-wise (mean, std) normalization constants for supported datasets."""
+    name = dataset_name.lower()
+    if name == "cifar10":
+        return CIFAR10_MEAN, CIFAR10_STD
+    if name == "cifar100":
+        return CIFAR100_MEAN, CIFAR100_STD
+    raise ValueError(f"Unsupported dataset: {dataset_name}")
+
+
+def compute_contributors_per_class(
+    partition_summary: dict[str, dict[int, int]],
+    num_classes: int,
+) -> dict[int, int]:
+    """Count how many distinct clients hold at least one sample of each class."""
+    counts: dict[int, int] = {}
+    for cls in range(num_classes):
+        counts[cls] = sum(1 for hist in partition_summary.values() if int(hist.get(cls, 0)) > 0)
+    return counts
+
 
 @dataclass
-class CIFAR10Bundle:
+class DatasetBundle:
     """DataLoaders for Phase 1 training, Phase 2 deterministic extraction, and evaluation."""
 
     client_train_loaders: dict[str, DataLoader]
@@ -25,33 +50,59 @@ class CIFAR10Bundle:
     test_loader: DataLoader
     partition_summary: dict[str, dict[int, int]]
     num_classes: int = 10
+    dataset_name: str = "cifar10"
+    contributors_per_class: dict[int, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.contributors_per_class and self.partition_summary:
+            self.contributors_per_class = compute_contributors_per_class(
+                self.partition_summary, self.num_classes
+            )
 
 
-def load_cifar10_splits(cfg: DatasetConfig, seed: int = 42) -> CIFAR10Bundle:
-    """Download/load CIFAR-10 and partition across simulated UAV clients."""
+# Backward-compatible alias for existing imports and unit tests
+CIFAR10Bundle = DatasetBundle
+
+
+def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
+    """Download/load CIFAR-10 or CIFAR-100 and partition across simulated UAV clients."""
+    name = cfg.name.lower()
+    mean, std = get_dataset_normalization(name)
+
     train_tf = transforms.Compose(
         [
             transforms.RandomCrop(32, padding=4),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
-            transforms.Normalize(CIFAR10_MEAN, CIFAR10_STD),
+            transforms.Normalize(mean, std),
         ]
     )
     eval_tf = transforms.Compose(
         [
             transforms.ToTensor(),
-            transforms.Normalize(CIFAR10_MEAN, CIFAR10_STD),
+            transforms.Normalize(mean, std),
         ]
     )
 
-    train_dataset_aug = datasets.CIFAR10(
+    if name == "cifar10":
+        ds_cls = datasets.CIFAR10
+        expected_classes = 10
+    elif name == "cifar100":
+        ds_cls = datasets.CIFAR100
+        expected_classes = 100
+    else:
+        raise ValueError(f"Unsupported dataset.name: {cfg.name}")
+
+    num_classes = expected_classes if cfg.num_classes <= 0 else cfg.num_classes
+
+    train_dataset_aug = ds_cls(
         root=cfg.data_dir, train=True, download=True, transform=train_tf
     )
     # Deterministic (non-augmented) view for clean one-shot Phase 2 activation extraction
-    train_dataset_clean = datasets.CIFAR10(
+    train_dataset_clean = ds_cls(
         root=cfg.data_dir, train=True, download=False, transform=eval_tf
     )
-    test_dataset = datasets.CIFAR10(
+    test_dataset = ds_cls(
         root=cfg.data_dir, train=False, download=True, transform=eval_tf
     )
 
@@ -73,7 +124,8 @@ def load_cifar10_splits(cfg: DatasetConfig, seed: int = 42) -> CIFAR10Bundle:
             max_samples_per_client=cfg.max_samples_per_client,
         )
 
-    summary = compute_partition_summary(labels, splits, num_classes=cfg.num_classes)
+    summary = compute_partition_summary(labels, splits, num_classes=num_classes)
+    contributors = compute_contributors_per_class(summary, num_classes=num_classes)
 
     client_train_loaders: dict[str, DataLoader] = {}
     client_extract_loaders: dict[str, DataLoader] = {}
@@ -81,10 +133,13 @@ def load_cifar10_splits(cfg: DatasetConfig, seed: int = 42) -> CIFAR10Bundle:
     for cid, idx in enumerate(splits):
         client_id = f"uav_{cid}"
         idx_list = idx.tolist()
+        loader_gen = torch.Generator()
+        loader_gen.manual_seed(seed * 1009 + cid)
         client_train_loaders[client_id] = DataLoader(
             Subset(train_dataset_aug, idx_list),
             batch_size=cfg.batch_size,
             shuffle=True,
+            generator=loader_gen,
             num_workers=cfg.num_workers,
             pin_memory=True,
         )
@@ -104,10 +159,17 @@ def load_cifar10_splits(cfg: DatasetConfig, seed: int = 42) -> CIFAR10Bundle:
         pin_memory=True,
     )
 
-    return CIFAR10Bundle(
+    return DatasetBundle(
         client_train_loaders=client_train_loaders,
         client_extract_loaders=client_extract_loaders,
         test_loader=test_loader,
         partition_summary=summary,
-        num_classes=cfg.num_classes,
+        num_classes=num_classes,
+        dataset_name=name,
+        contributors_per_class=contributors,
     )
+
+
+def load_cifar10_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
+    """Backward-compatible wrapper that dispatches to `load_dataset_splits`."""
+    return load_dataset_splits(cfg, seed=seed)

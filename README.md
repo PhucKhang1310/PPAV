@@ -96,7 +96,30 @@ python scripts/run_benchmark_matrix.py \
   -o model.cut_layer=3 -o model.bottleneck_channels=32
 ```
 
-All runs save full configuration (`config.yaml`) and metrics (`metrics.json` — accuracy, per-class variance, exact serialized ciphertext MiB, communication expansion ratio, and per-phase timing) under `outputs/<run_name>/` and append a summary row to `outputs/summary.csv`.
+All runs save full configuration (`config.yaml`) and metrics (`metrics.json` — accuracy, macro-F1, worst-class accuracy, per-class variance, exact serialized ciphertext MiB, total protocol communication, and per-phase timing) under `outputs/<run_name>/` and append a summary row to `outputs/summary.csv`.
+
+### 6. IEEE SMC 2027 Controlled Paper Evaluation Suite
+
+Run all controlled suites (`p1` matched baselines, `e1` matched Cut-3 aggregation ablations, `p2` non-IID heterogeneity sweep, `p3` CIFAR-100, `e2` client scalability $N \in \{10, 20\}$, and `p4` privacy/feature-inversion audit) with automatic Phase 1 checkpoint reuse and session resume:
+
+```bash
+# Preview the full run matrix and checkpoint reuse plan
+python scripts/run_paper_suite.py --dry-run
+
+# Run fast GPU suites first (on Kaggle T4 x2, include configs/dual_gpu.yaml)
+python scripts/run_paper_suite.py \
+  --base-configs configs/base.yaml configs/paper_smc2027.yaml configs/dual_gpu.yaml \
+  --suites p1 e1 p2 p3 e2 p4 \
+  --skip-paillier
+
+# Run B06 Threshold Paillier separately (automatically reuses saved Phase 1 checkpoints)
+python scripts/run_paper_suite.py \
+  --base-configs configs/base.yaml configs/paper_smc2027.yaml configs/dual_gpu.yaml \
+  --suites p1 --paillier-workers 8
+
+# Aggregate results into CSVs, LaTeX tables, and publication figures
+python scripts/generate_paper_assets.py --results-dir outputs/paper_smc2027
+```
 
 ---
 

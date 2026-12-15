@@ -27,6 +27,7 @@ def build_aggregator(
             num_classes=num_classes,
             estimate_variance=cfg.estimate_variance,
             synthetic_samples_per_prototype=cfg.synthetic_samples_per_prototype,
+            min_class_contributors=cfg.min_class_contributors,
         )
     if method == "multi_proto":
         return MultiProtoAggregator(

@@ -1,9 +1,11 @@
-"""End-to-end Ampere Split Federated Learning Orchestrator."""
+"""End-to-end Ampere Split Federated Learning & FedAvg Baseline Orchestrator."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import datetime
+from pathlib import Path
 import queue
 import random
 import time
@@ -11,14 +13,15 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch import nn
 
 from ppav.aggregation.multi_proto import MultiProtoAggregator, initialize_shared_anchors
 from ppav.aggregation.registry import build_aggregator
 from ppav.config import ExperimentConfig
 from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
-from ppav.data.datasets import CIFAR10Bundle, load_cifar10_splits
+from ppav.data.datasets import DatasetBundle, load_dataset_splits
 from ppav.metrics.telemetry import ExperimentTelemetry, save_run_artifacts
-from ppav.models.split_backbone import build_split_model
+from ppav.models.split_backbone import build_full_model, build_split_model
 from ppav.shamir.custodian import DecryptionGate
 
 from .aggregator_server import AggregationServer, fedavg_state_dicts
@@ -32,6 +35,13 @@ def set_global_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def state_dict_nbytes(state_dict: dict[str, torch.Tensor]) -> int:
+    """Return exact serialized float/parameter byte size of a PyTorch state_dict."""
+    return sum(int(t.numel() * t.element_size()) for t in state_dict.values())
 
 
 def resolve_devices(device_str: str, use_multi_gpu: bool = True) -> list[torch.device]:
@@ -52,10 +62,72 @@ def resolve_device(device_str: str) -> torch.device:
     return resolve_devices(device_str, use_multi_gpu=False)[0]
 
 
-class AmpereSFLOrchestrator:
-    """Runs the 3-phase decoupled Ampere SFL pipeline across isolated simulated roles."""
+def _phase1_signature(cfg: ExperimentConfig, num_classes: int) -> dict[str, Any]:
+    """Signature uniquely identifying a Phase 1 client training trajectory."""
+    return {
+        "seed": int(cfg.seed),
+        "dataset": cfg.dataset.name.lower(),
+        "num_classes": int(num_classes),
+        "partition": cfg.dataset.partition,
+        "dirichlet_alpha": float(cfg.dataset.dirichlet_alpha) if cfg.dataset.partition == "dirichlet" else None,
+        "num_clients": int(cfg.dataset.num_clients),
+        "max_samples_per_client": cfg.dataset.max_samples_per_client,
+        "backbone": cfg.model.backbone,
+        "cut_layer": int(cfg.model.cut_layer),
+        "bottleneck_channels": cfg.model.bottleneck_channels,
+        "aux_hidden_dim": int(cfg.model.aux_hidden_dim),
+        "client_rounds": int(cfg.ampere.client_rounds),
+        "client_local_epochs": int(cfg.ampere.client_local_epochs),
+        "client_lr": float(cfg.ampere.client_lr),
+        "client_momentum": float(cfg.ampere.client_momentum),
+        "client_weight_decay": float(cfg.ampere.client_weight_decay),
+    }
 
-    def __init__(self, cfg: ExperimentConfig, data_bundle: CIFAR10Bundle | None = None) -> None:
+
+def _train_fedavg_client_local(
+    model_template: nn.Module,
+    global_state: dict[str, torch.Tensor],
+    train_loader: Any,
+    cfg_ampere: Any,
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], int, float]:
+    """Run standard FedAvg local epochs on a full backbone."""
+    local_model = copy.deepcopy(model_template)
+    local_model.load_state_dict(global_state)
+    local_model.to(device).train()
+
+    optimizer = torch.optim.SGD(
+        local_model.parameters(),
+        lr=cfg_ampere.client_lr,
+        momentum=cfg_ampere.client_momentum,
+        weight_decay=cfg_ampere.client_weight_decay,
+    )
+    criterion = nn.CrossEntropyLoss()
+
+    total_loss = 0.0
+    total_samples = 0
+    for _epoch in range(cfg_ampere.client_local_epochs):
+        for images, targets in train_loader:
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            optimizer.zero_grad()
+            logits = local_model(images)
+            loss = criterion(logits, targets)
+            loss.backward()
+            optimizer.step()
+
+            bs = int(targets.size(0))
+            total_loss += float(loss.item()) * bs
+            total_samples += bs
+
+    state = {k: v.detach().cpu().clone() for k, v in local_model.state_dict().items()}
+    return state, len(train_loader.dataset), total_loss / max(total_samples, 1)
+
+
+class AmpereSFLOrchestrator:
+    """Runs the 3-phase decoupled Ampere SFL pipeline (or standard FedAvg baseline)."""
+
+    def __init__(self, cfg: ExperimentConfig, data_bundle: DatasetBundle | None = None) -> None:
         cfg.validate()
         self.cfg = cfg
         self.devices = resolve_devices(cfg.device, use_multi_gpu=cfg.use_multi_gpu)
@@ -87,12 +159,139 @@ class AmpereSFLOrchestrator:
         with ThreadPoolExecutor(max_workers=len(self.devices)) as pool:
             return list(pool.map(_worker, items))
 
+    def _init_telemetry(
+        self,
+        run_name: str,
+        bundle: DatasetBundle,
+        activation_shape: list[int],
+        activation_dim: int,
+    ) -> ExperimentTelemetry:
+        contrib_map = {str(k): int(v) for k, v in bundle.contributors_per_class.items()}
+        min_obs = min(bundle.contributors_per_class.values()) if bundle.contributors_per_class else 0
+        return ExperimentTelemetry(
+            run_name=run_name,
+            crypto_scheme=self.cfg.crypto.scheme if self.cfg.training_mode == "ampere" else "none",
+            aggregation_method=(
+                self.cfg.aggregation.method if self.cfg.training_mode == "ampere" else "fedavg"
+            ),
+            shamir_enabled=(
+                self.cfg.shamir.enabled if self.cfg.training_mode == "ampere" else False
+            ),
+            shamir_mode=self.cfg.shamir.mode,
+            shamir_threshold=self.cfg.shamir.threshold,
+            shamir_num_custodians=self.cfg.shamir.num_custodians,
+            backbone=self.cfg.model.backbone,
+            cut_layer=self.cfg.model.cut_layer if self.cfg.training_mode == "ampere" else 0,
+            activation_shape=activation_shape,
+            activation_dim=activation_dim,
+            num_clients=len(bundle.client_train_loaders),
+            partition=self.cfg.dataset.partition,
+            dirichlet_alpha=self.cfg.dataset.dirichlet_alpha,
+            training_mode=self.cfg.training_mode,
+            experiment_tag=self.cfg.experiment_tag,
+            seed=self.cfg.seed,
+            dataset_name=bundle.dataset_name,
+            num_classes=bundle.num_classes,
+            bottleneck_channels=(
+                self.cfg.model.bottleneck_channels if self.cfg.training_mode == "ampere" else None
+            ),
+            client_rounds=self.cfg.ampere.client_rounds,
+            client_local_epochs=self.cfg.ampere.client_local_epochs,
+            server_epochs=(
+                self.cfg.ampere.server_epochs if self.cfg.training_mode == "ampere" else 0
+            ),
+            max_activations_per_client=self.cfg.aggregation.max_activations_per_client,
+            synthetic_samples_per_prototype=self.cfg.aggregation.synthetic_samples_per_prototype,
+            min_contributors=self.cfg.shamir.min_contributors,
+            min_class_contributors=self.cfg.aggregation.min_class_contributors,
+            contributors_per_class=contrib_map,
+            min_observed_class_contributors=min_obs,
+        )
+
+    def _run_fedavg(self, bundle: DatasetBundle, save_outputs: bool) -> ExperimentTelemetry:
+        """Run standard FedAvg baseline using the exact unsplit backbone & client partitions."""
+        t_start = time.perf_counter()
+        full_model = build_full_model(self.cfg.model, num_classes=bundle.num_classes)
+        global_state = {k: v.detach().cpu().clone() for k, v in full_model.state_dict().items()}
+        model_bytes = state_dict_nbytes(global_state)
+
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag_prefix = f"{self.cfg.experiment_tag}_" if self.cfg.experiment_tag else ""
+        run_name = f"{timestamp}_{tag_prefix}fedavg_{bundle.dataset_name}_s{self.cfg.seed}"
+
+        telemetry = self._init_telemetry(
+            run_name=run_name,
+            bundle=bundle,
+            activation_shape=[],
+            activation_dim=0,
+        )
+
+        client_loaders = list(bundle.client_train_loaders.values())
+        devices_desc = ", ".join(str(d) for d in self.devices)
+        print(
+            f"[PPAV-FedAvg] Starting Standard FedAvg: "
+            f"{self.cfg.ampere.client_rounds} rounds x {self.cfg.ampere.client_local_epochs} epochs "
+            f"across {len(client_loaders)} clients on [{devices_desc}]"
+        )
+
+        t_train = time.perf_counter()
+        for rnd in range(1, self.cfg.ampere.client_rounds + 1):
+            round_results = self._run_across_devices(
+                client_loaders,
+                lambda loader, dev: _train_fedavg_client_local(
+                    full_model, global_state, loader, self.cfg.ampere, dev
+                ),
+            )
+            states = [r[0] for r in round_results]
+            counts = [r[1] for r in round_results]
+            losses = [r[2] for r in round_results]
+            global_state = fedavg_state_dicts(states, counts)
+            print(
+                f"  FedAvg Round {rnd}/{self.cfg.ampere.client_rounds} | "
+                f"avg client loss={np.mean(losses):.4f}"
+            )
+
+        full_model.load_state_dict(global_state)
+        telemetry.phase1_client_train_sec = time.perf_counter() - t_train
+        # Bidirectional FedAvg communication: download + upload per client per round
+        telemetry.phase1_model_comm_bytes = (
+            2 * len(client_loaders) * model_bytes * self.cfg.ampere.client_rounds
+        )
+        telemetry.finalize_comm_metrics()
+
+        eval_res = TrainingServer.evaluate_full_model(
+            full_model, bundle.test_loader, self.device, num_classes=bundle.num_classes
+        )
+        telemetry.final_test_acc = float(eval_res["accuracy"])
+        telemetry.final_test_loss = float(eval_res["loss"])
+        telemetry.final_macro_f1 = float(eval_res["macro_f1"])
+        telemetry.per_class_acc = dict(eval_res["per_class_acc"])  # type: ignore[arg-type]
+        telemetry.per_class_acc_std = float(eval_res["per_class_acc_std"])
+        telemetry.worst_class_acc = float(eval_res["worst_class_acc"])
+        telemetry.total_runtime_sec = time.perf_counter() - t_start
+
+        print(
+            f"[PPAV-FedAvg] Complete in {telemetry.total_runtime_sec:.2f}s | "
+            f"Final Acc={telemetry.final_test_acc:.4f} | Macro-F1={telemetry.final_macro_f1:.4f} | "
+            f"Comm={telemetry.phase1_model_comm_mib:.2f} MiB"
+        )
+
+        if save_outputs:
+            out_path = save_run_artifacts(self.cfg.output_dir, self.cfg, telemetry)
+            print(f"[PPAV-FedAvg] Saved metrics and config to {out_path}")
+
+        return telemetry
+
     def run(self, save_outputs: bool = True) -> ExperimentTelemetry:
         t_start = time.perf_counter()
         set_global_seed(self.cfg.seed)
         rng = np.random.default_rng(self.cfg.seed)
 
-        bundle = self._data_bundle or load_cifar10_splits(self.cfg.dataset, seed=self.cfg.seed)
+        bundle = self._data_bundle or load_dataset_splits(self.cfg.dataset, seed=self.cfg.seed)
+
+        if self.cfg.training_mode == "fedavg":
+            return self._run_fedavg(bundle, save_outputs=save_outputs)
+
         split_model = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
 
         client_ids = list(bundle.client_train_loaders.keys())
@@ -135,66 +334,138 @@ class AmpereSFLOrchestrator:
         )
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_name = f"{timestamp}_{self.cfg.crypto.scheme}_{self.cfg.aggregation.method}"
-        telemetry = ExperimentTelemetry(
+        tag_prefix = f"{self.cfg.experiment_tag}_" if self.cfg.experiment_tag else ""
+        run_name = (
+            f"{timestamp}_{tag_prefix}{self.cfg.crypto.scheme}_{self.cfg.aggregation.method}"
+        )
+        telemetry = self._init_telemetry(
             run_name=run_name,
-            crypto_scheme=self.cfg.crypto.scheme,
-            aggregation_method=self.cfg.aggregation.method,
-            shamir_enabled=self.cfg.shamir.enabled,
-            shamir_mode=self.cfg.shamir.mode,
-            shamir_threshold=self.cfg.shamir.threshold,
-            shamir_num_custodians=self.cfg.shamir.num_custodians,
-            backbone=self.cfg.model.backbone,
-            cut_layer=self.cfg.model.cut_layer,
+            bundle=bundle,
             activation_shape=list(split_model.activation_shape),
             activation_dim=split_model.activation_dim,
-            num_clients=len(uav_clients),
-            partition=self.cfg.dataset.partition,
-            dirichlet_alpha=self.cfg.dataset.dirichlet_alpha,
         )
 
         # ------------------------------------------------------------------
         # PHASE 1: Ampere Decoupled Client Local Training + FedAvg Sync
+        #          (with optional checkpoint save / reuse across baselines)
         # ------------------------------------------------------------------
-        t_p1 = time.perf_counter()
-        global_client_state = {
-            k: v.detach().cpu().clone() for k, v in split_model.client_net.state_dict().items()
-        }
-        global_aux_state = {
-            k: v.detach().cpu().clone() for k, v in split_model.aux_head.state_dict().items()
-        }
-
-        devices_desc = ", ".join(str(d) for d in self.devices)
-        print(
-            f"[PPAV] Starting Phase 1 (Ampere Client Training): "
-            f"{self.cfg.ampere.client_rounds} rounds x {self.cfg.ampere.client_local_epochs} epochs "
-            f"across {len(uav_clients)} UAVs on [{devices_desc}]"
+        expected_sig = _phase1_signature(self.cfg, num_classes=bundle.num_classes)
+        ckpt_load_path = (
+            Path(self.cfg.phase1_checkpoint_load)
+            if self.cfg.phase1_checkpoint_load
+            else None
         )
-        for rnd in range(1, self.cfg.ampere.client_rounds + 1):
-            round_results = self._run_across_devices(
-                uav_clients,
-                lambda client, dev: client.train_local(
-                    global_client_state, global_aux_state, self.cfg.ampere, dev
-                ),
+
+        if ckpt_load_path is not None and ckpt_load_path.exists():
+            print(f"[PPAV] Loading Phase 1 checkpoint from {ckpt_load_path}", flush=True)
+            ckpt = torch.load(ckpt_load_path, map_location="cpu", weights_only=False)
+            saved_sig = ckpt.get("signature", {})
+            mismatches = {
+                k: (saved_sig.get(k), expected_sig[k])
+                for k in expected_sig
+                if saved_sig.get(k) != expected_sig[k]
+            }
+            if mismatches:
+                raise ValueError(
+                    f"Phase 1 checkpoint signature mismatch at {ckpt_load_path}: {mismatches}"
+                )
+            global_client_state = ckpt["client_state"]
+            global_aux_state = ckpt["aux_state"]
+            split_model.client_net.load_state_dict(global_client_state)
+            split_model.aux_head.load_state_dict(global_aux_state)
+            telemetry.phase1_reused_checkpoint = True
+            telemetry.phase1_client_train_sec = float(ckpt.get("phase1_client_train_sec", 0.0))
+            telemetry.phase1_model_comm_bytes = int(ckpt.get("phase1_model_comm_bytes", 0))
+            aux_eval = ckpt.get("aux_eval")
+            if aux_eval is None:
+                aux_eval = TrainingServer.evaluate_client_aux_detailed(
+                    split_model.client_net,
+                    split_model.aux_head,
+                    bundle.test_loader,
+                    self.device,
+                    num_classes=bundle.num_classes,
+                )
+        else:
+            t_p1 = time.perf_counter()
+            global_client_state = {
+                k: v.detach().cpu().clone()
+                for k, v in split_model.client_net.state_dict().items()
+            }
+            global_aux_state = {
+                k: v.detach().cpu().clone()
+                for k, v in split_model.aux_head.state_dict().items()
+            }
+            p1_single_transfer_bytes = state_dict_nbytes(global_client_state) + state_dict_nbytes(
+                global_aux_state
             )
-            c_states = [r[0] for r in round_results]
-            a_states = [r[1] for r in round_results]
-            counts = [r[2] for r in round_results]
-            losses = [r[3] for r in round_results]
 
-            global_client_state = fedavg_state_dicts(c_states, counts)
-            global_aux_state = fedavg_state_dicts(a_states, counts)
-            print(f"  Round {rnd}/{self.cfg.ampere.client_rounds} | avg client aux loss={np.mean(losses):.4f}")
+            devices_desc = ", ".join(str(d) for d in self.devices)
+            print(
+                f"[PPAV] Starting Phase 1 (Ampere Client Training): "
+                f"{self.cfg.ampere.client_rounds} rounds x {self.cfg.ampere.client_local_epochs} epochs "
+                f"across {len(uav_clients)} UAVs on [{devices_desc}]"
+            )
+            for rnd in range(1, self.cfg.ampere.client_rounds + 1):
+                round_results = self._run_across_devices(
+                    uav_clients,
+                    lambda client, dev: client.train_local(
+                        global_client_state, global_aux_state, self.cfg.ampere, dev
+                    ),
+                )
+                c_states = [r[0] for r in round_results]
+                a_states = [r[1] for r in round_results]
+                counts = [r[2] for r in round_results]
+                losses = [r[3] for r in round_results]
 
-        split_model.client_net.load_state_dict(global_client_state)
-        split_model.aux_head.load_state_dict(global_aux_state)
-        telemetry.phase1_client_train_sec = time.perf_counter() - t_p1
-        telemetry.phase1_aux_test_acc = TrainingServer.evaluate_client_aux(
-            split_model.client_net, split_model.aux_head, bundle.test_loader, self.device
-        )
+                global_client_state = fedavg_state_dicts(c_states, counts)
+                global_aux_state = fedavg_state_dicts(a_states, counts)
+                print(
+                    f"  Round {rnd}/{self.cfg.ampere.client_rounds} | "
+                    f"avg client aux loss={np.mean(losses):.4f}"
+                )
+
+            split_model.client_net.load_state_dict(global_client_state)
+            split_model.aux_head.load_state_dict(global_aux_state)
+            telemetry.phase1_client_train_sec = time.perf_counter() - t_p1
+            telemetry.phase1_model_comm_bytes = (
+                2 * len(uav_clients) * p1_single_transfer_bytes * self.cfg.ampere.client_rounds
+            )
+            aux_eval = TrainingServer.evaluate_client_aux_detailed(
+                split_model.client_net,
+                split_model.aux_head,
+                bundle.test_loader,
+                self.device,
+                num_classes=bundle.num_classes,
+            )
+
+            if self.cfg.phase1_checkpoint_save:
+                save_path = Path(self.cfg.phase1_checkpoint_save)
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "signature": expected_sig,
+                        "client_state": global_client_state,
+                        "aux_state": global_aux_state,
+                        "phase1_client_train_sec": telemetry.phase1_client_train_sec,
+                        "phase1_model_comm_bytes": telemetry.phase1_model_comm_bytes,
+                        "aux_eval": aux_eval,
+                        "contributors_per_class": bundle.contributors_per_class,
+                    },
+                    save_path,
+                )
+                print(f"[PPAV] Saved Phase 1 checkpoint to {save_path}", flush=True)
+
+        telemetry.phase1_aux_test_acc = float(aux_eval["accuracy"])
+        telemetry.phase1_aux_macro_f1 = float(aux_eval["macro_f1"])
+        telemetry.phase1_aux_class_acc_std = float(aux_eval["per_class_acc_std"])
+        telemetry.phase1_aux_worst_class_acc = float(aux_eval["worst_class_acc"])
+        telemetry.phase1_aux_per_class_acc = dict(aux_eval["per_class_acc"])  # type: ignore[arg-type]
+
         print(
-            f"[PPAV] Phase 1 complete in {telemetry.phase1_client_train_sec:.2f}s | "
-            f"Client+Aux Test Acc={telemetry.phase1_aux_test_acc:.4f}"
+            f"[PPAV] Phase 1 ready ({'reused' if telemetry.phase1_reused_checkpoint else f'{telemetry.phase1_client_train_sec:.2f}s'}) | "
+            f"Client+Aux Test Acc={telemetry.phase1_aux_test_acc:.4f} | "
+            f"Macro-F1={telemetry.phase1_aux_macro_f1:.4f} | "
+            f"Worst-Class={telemetry.phase1_aux_worst_class_acc:.4f}"
         )
 
         # ------------------------------------------------------------------
@@ -269,7 +540,9 @@ class AmpereSFLOrchestrator:
                     )
                     telemetry.phase2_decrypt_sec += time.perf_counter() - t_d
                     current_refs = aggregator.extract_centroids_dict(km_dec, km_agg, current_refs)
-                    print(f"  FedKMeans alignment round {km_rnd}/{self.cfg.aggregation.fed_kmeans_rounds} complete")
+                    print(
+                        f"  FedKMeans alignment round {km_rnd}/{self.cfg.aggregation.fed_kmeans_rounds} complete"
+                    )
 
                 shared_state = {"anchors": anchors, "centroids": current_refs}
 
@@ -318,6 +591,16 @@ class AmpereSFLOrchestrator:
         server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
         telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
         telemetry.aggregation_stats = dict(server_dataset.stats)
+        if "suppressed_classes" in server_dataset.stats:
+            telemetry.suppressed_classes = [int(c) for c in server_dataset.stats["suppressed_classes"]]
+        if "contributors_per_class" in server_dataset.stats:
+            telemetry.contributors_per_class = {
+                str(k): int(v) for k, v in server_dataset.stats["contributors_per_class"].items()
+            }
+            if telemetry.contributors_per_class:
+                telemetry.min_observed_class_contributors = min(
+                    telemetry.contributors_per_class.values()
+                )
         telemetry.finalize_comm_metrics()
 
         print(
@@ -342,14 +625,18 @@ class AmpereSFLOrchestrator:
         )
         telemetry.final_test_acc = float(eval_res["accuracy"])
         telemetry.final_test_loss = float(eval_res["loss"])
+        telemetry.final_macro_f1 = float(eval_res["macro_f1"])
         telemetry.per_class_acc = dict(eval_res["per_class_acc"])  # type: ignore[arg-type]
         telemetry.per_class_acc_std = float(eval_res["per_class_acc_std"])
+        telemetry.worst_class_acc = float(eval_res["worst_class_acc"])
+        telemetry.server_gain_acc = telemetry.final_test_acc - telemetry.phase1_aux_test_acc
         telemetry.total_runtime_sec = time.perf_counter() - t_start
 
         print(
             f"[PPAV] Phase 3 complete in {telemetry.phase3_server_train_sec:.2f}s | "
-            f"Final End-to-End Test Acc={telemetry.final_test_acc:.4f} "
-            f"(class std={telemetry.per_class_acc_std:.4f})"
+            f"Final Acc={telemetry.final_test_acc:.4f} (gain={telemetry.server_gain_acc:+.4f}, "
+            f"Macro-F1={telemetry.final_macro_f1:.4f}, class std={telemetry.per_class_acc_std:.4f}, "
+            f"worst={telemetry.worst_class_acc:.4f})"
         )
 
         if save_outputs:

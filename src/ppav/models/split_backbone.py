@@ -161,3 +161,17 @@ def build_split_model(
         activation_shape=act_shape,
         activation_dim=act_dim,
     )
+
+
+def build_full_model(cfg: ModelConfig, num_classes: int = 10) -> nn.Module:
+    """Build the exact unsplit CIFAR-adapted backbone for standard FedAvg baselines."""
+    if cfg.backbone == "resnet18":
+        backbone = models.resnet18(weights=None, num_classes=num_classes)
+        backbone.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        backbone.maxpool = nn.Identity()
+        return backbone
+    if cfg.backbone == "mobilenet_v2":
+        backbone = models.mobilenet_v2(weights=None, num_classes=num_classes)
+        backbone.features[0][0].stride = (1, 1)
+        return backbone
+    raise ValueError(f"Unsupported backbone: {cfg.backbone}")

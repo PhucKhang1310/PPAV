@@ -7,6 +7,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from ppav.crypto.base import ActivationCryptoBackend, EncryptedVector, PublicContext
+from ppav.shamir.custodian import PolicyViolationError
 
 from .base import (
     ActivationAggregator,
@@ -26,10 +27,12 @@ class ClassProtoAggregator(ActivationAggregator):
         num_classes: int = 10,
         estimate_variance: bool = True,
         synthetic_samples_per_prototype: int = 50,
+        min_class_contributors: int = 1,
     ) -> None:
         self.num_classes = int(num_classes)
         self.estimate_variance = bool(estimate_variance)
         self.synthetic_samples_per_prototype = int(synthetic_samples_per_prototype)
+        self.min_class_contributors = max(int(min_class_contributors), 1)
 
     def client_prepare(
         self,
@@ -98,12 +101,20 @@ class ClassProtoAggregator(ActivationAggregator):
         agg_sum_vecs: list[EncryptedVector] = []
         agg_sq_vecs: list[EncryptedVector] = []
         total_counts: list[int] = []
+        contributors_per_class: dict[int, int] = {}
+        samples_per_class: dict[int, int] = {}
+        suppressed_classes: list[int] = []
 
         for cls in range(self.num_classes):
             cls_sum_cts = [u.payload["sums"][cls] for u in uploads if cls in u.payload["sums"]]
+            contributors_per_class[cls] = len(cls_sum_cts)
+            cls_count = sum(u.payload["counts"][cls] for u in uploads if cls in u.payload["counts"])
+            samples_per_class[cls] = cls_count
             if not cls_sum_cts:
                 continue
-            cls_count = sum(u.payload["counts"][cls] for u in uploads if cls in u.payload["counts"])
+            if len(cls_sum_cts) < self.min_class_contributors:
+                suppressed_classes.append(cls)
+                continue
             active_classes.append(cls)
             total_counts.append(cls_count)
             agg_sum_vecs.append(crypto.sum_vectors(cls_sum_cts, pub_ctx))
@@ -114,13 +125,23 @@ class ClassProtoAggregator(ActivationAggregator):
                 ]
                 agg_sq_vecs.append(crypto.sum_vectors(cls_sq_cts, pub_ctx))
 
+        if not active_classes:
+            raise PolicyViolationError(
+                f"All classes had fewer than min_class_contributors={self.min_class_contributors} "
+                f"contributing clients (suppressed_classes={suppressed_classes})."
+            )
+
         all_encrypted = agg_sum_vecs + agg_sq_vecs
         total_bytes = sum(v.size_bytes for v in all_encrypted)
         manifest = self._build_manifest(
             method=self.method,
             uploads=uploads,
             agg_vectors=all_encrypted,
-            metadata={"num_prototypes": len(active_classes)},
+            metadata={
+                "num_prototypes": len(active_classes),
+                "min_class_contributors": self.min_class_contributors,
+                "suppressed_classes": suppressed_classes,
+            },
         )
 
         return EncryptedAggregate(
@@ -130,6 +151,9 @@ class ClassProtoAggregator(ActivationAggregator):
                 "classes": active_classes,
                 "counts": total_counts,
                 "has_variance": self.estimate_variance,
+                "contributors_per_class": contributors_per_class,
+                "samples_per_class": samples_per_class,
+                "suppressed_classes": suppressed_classes,
             },
             manifest=manifest,
             total_bytes=total_bytes,
@@ -180,5 +204,11 @@ class ClassProtoAggregator(ActivationAggregator):
                 "num_training_samples": len(out_acts),
                 "has_variance_augmentation": has_variance
                 and self.synthetic_samples_per_prototype > 0,
+                "min_class_contributors": self.min_class_contributors,
+                "contributors_per_class": {
+                    str(k): int(v)
+                    for k, v in aggregate.metadata.get("contributors_per_class", {}).items()
+                },
+                "suppressed_classes": list(aggregate.metadata.get("suppressed_classes", [])),
             },
         )

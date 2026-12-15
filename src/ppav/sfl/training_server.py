@@ -115,6 +115,46 @@ class TrainingServer:
         self.server_net = base_net
         return history
 
+    @staticmethod
+    def _summarize_predictions(
+        all_preds: list[np.ndarray],
+        all_targets: list[np.ndarray],
+        total_loss: float,
+        num_classes: int,
+    ) -> dict[str, float | dict[str, float]]:
+        """Compute accuracy, loss, macro-F1, per-class accuracy, SD, and worst-class accuracy."""
+        preds = np.concatenate(all_preds, axis=0) if all_preds else np.empty(0, dtype=np.int64)
+        targets = np.concatenate(all_targets, axis=0) if all_targets else np.empty(0, dtype=np.int64)
+        total = int(len(targets))
+        correct = int(np.sum(preds == targets)) if total > 0 else 0
+
+        per_class: dict[str, float] = {}
+        f1_scores: list[float] = []
+        present_accs: list[float] = []
+        for cls in range(num_classes):
+            t_mask = targets == cls
+            p_mask = preds == cls
+            support = int(np.sum(t_mask))
+            tp = int(np.sum(t_mask & p_mask))
+            fp = int(np.sum((~t_mask) & p_mask))
+            fn = support - tp
+            cls_acc = float(tp / max(support, 1))
+            per_class[str(cls)] = cls_acc
+            if support > 0:
+                present_accs.append(cls_acc)
+                denom = 2 * tp + fp + fn
+                f1_scores.append(float(2 * tp / denom) if denom > 0 else 0.0)
+
+        per_class_vals = present_accs if present_accs else list(per_class.values())
+        return {
+            "accuracy": float(correct / max(total, 1)),
+            "loss": float(total_loss / max(total, 1)),
+            "macro_f1": float(np.mean(f1_scores)) if f1_scores else 0.0,
+            "per_class_acc": per_class,
+            "per_class_acc_std": float(np.std(per_class_vals)) if per_class_vals else 0.0,
+            "worst_class_acc": float(np.min(per_class_vals)) if per_class_vals else 0.0,
+        }
+
     @torch.no_grad()
     def evaluate_end_to_end(
         self,
@@ -128,10 +168,8 @@ class TrainingServer:
 
         criterion = nn.CrossEntropyLoss(reduction="sum")
         total_loss = 0.0
-        correct = 0
-        total = 0
-        class_correct = np.zeros(self.num_classes, dtype=np.int64)
-        class_total = np.zeros(self.num_classes, dtype=np.int64)
+        all_preds: list[np.ndarray] = []
+        all_targets: list[np.ndarray] = []
 
         for images, targets in test_loader:
             images = images.to(device, non_blocking=True)
@@ -140,27 +178,37 @@ class TrainingServer:
             feats = client_net(images)
             logits = self.server_net(feats)
             total_loss += float(criterion(logits, targets).item())
-            preds = logits.argmax(dim=1)
-            correct += int((preds == targets).sum().item())
-            total += int(targets.size(0))
+            all_preds.append(logits.argmax(dim=1).detach().cpu().numpy())
+            all_targets.append(targets.detach().cpu().numpy())
 
-            for cls in range(self.num_classes):
-                mask = targets == cls
-                if torch.any(mask):
-                    class_total[cls] += int(mask.sum().item())
-                    class_correct[cls] += int((preds[mask] == targets[mask]).sum().item())
+        return self._summarize_predictions(all_preds, all_targets, total_loss, self.num_classes)
 
-        per_class = {
-            str(cls): float(class_correct[cls] / max(class_total[cls], 1))
-            for cls in range(self.num_classes)
-        }
-        per_class_vals = list(per_class.values())
-        return {
-            "accuracy": float(correct / max(total, 1)),
-            "loss": float(total_loss / max(total, 1)),
-            "per_class_acc": per_class,
-            "per_class_acc_std": float(np.std(per_class_vals)),
-        }
+    @staticmethod
+    @torch.no_grad()
+    def evaluate_client_aux_detailed(
+        client_net: nn.Module,
+        aux_head: nn.Module,
+        test_loader: DataLoader,
+        device: torch.device,
+        num_classes: int = 10,
+    ) -> dict[str, float | dict[str, float]]:
+        """Evaluate Phase 1 global `client_net + aux_head` with full per-class & macro-F1 metrics."""
+        client_net.to(device).eval()
+        aux_head.to(device).eval()
+        criterion = nn.CrossEntropyLoss(reduction="sum")
+        total_loss = 0.0
+        all_preds: list[np.ndarray] = []
+        all_targets: list[np.ndarray] = []
+
+        for images, targets in test_loader:
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            logits = aux_head(client_net(images))
+            total_loss += float(criterion(logits, targets).item())
+            all_preds.append(logits.argmax(dim=1).detach().cpu().numpy())
+            all_targets.append(targets.detach().cpu().numpy())
+
+        return TrainingServer._summarize_predictions(all_preds, all_targets, total_loss, num_classes)
 
     @staticmethod
     @torch.no_grad()
@@ -182,3 +230,28 @@ class TrainingServer:
             correct += int((preds == targets).sum().item())
             total += int(targets.size(0))
         return float(correct / max(total, 1))
+
+    @staticmethod
+    @torch.no_grad()
+    def evaluate_full_model(
+        model: nn.Module,
+        test_loader: DataLoader,
+        device: torch.device,
+        num_classes: int = 10,
+    ) -> dict[str, float | dict[str, float]]:
+        """Evaluate an unsplit model (e.g., standard FedAvg ResNet-18) on the test set."""
+        model.to(device).eval()
+        criterion = nn.CrossEntropyLoss(reduction="sum")
+        total_loss = 0.0
+        all_preds: list[np.ndarray] = []
+        all_targets: list[np.ndarray] = []
+
+        for images, targets in test_loader:
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            logits = model(images)
+            total_loss += float(criterion(logits, targets).item())
+            all_preds.append(logits.argmax(dim=1).detach().cpu().numpy())
+            all_targets.append(targets.detach().cpu().numpy())
+
+        return TrainingServer._summarize_predictions(all_preds, all_targets, total_loss, num_classes)

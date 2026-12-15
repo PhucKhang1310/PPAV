@@ -34,6 +34,22 @@ class ExperimentTelemetry:
     partition: str
     dirichlet_alpha: float
 
+    # Experiment configuration metadata
+    training_mode: str = "ampere"
+    experiment_tag: str = ""
+    seed: int = 42
+    dataset_name: str = "cifar10"
+    num_classes: int = 10
+    bottleneck_channels: int | None = None
+    client_rounds: int = 5
+    client_local_epochs: int = 2
+    server_epochs: int = 20
+    max_activations_per_client: int | None = None
+    synthetic_samples_per_prototype: int = 20
+    min_contributors: int = 3
+    min_class_contributors: int = 1
+    phase1_reused_checkpoint: bool = False
+
     # Timing breakdown (seconds)
     phase1_client_train_sec: float = 0.0
     phase2_extract_sec: float = 0.0
@@ -44,6 +60,8 @@ class ExperimentTelemetry:
     total_runtime_sec: float = 0.0
 
     # Communication metrics (bytes & MiB)
+    phase1_model_comm_bytes: int = 0
+    phase1_model_comm_mib: float = 0.0
     total_plaintext_bytes: int = 0
     total_upload_ciphertext_bytes: int = 0
     aggregate_ciphertext_bytes: int = 0
@@ -52,16 +70,31 @@ class ExperimentTelemetry:
     avg_upload_mib_per_client: float = 0.0
     aggregate_ciphertext_mib: float = 0.0
     comm_ratio_vs_plaintext: float = 0.0
+    total_protocol_comm_mib: float = 0.0
 
-    # Utility & accuracy metrics
+    # Utility & accuracy metrics (Phase 1 Aux + Phase 3 Final)
     phase1_aux_test_acc: float = 0.0
+    phase1_aux_macro_f1: float = 0.0
+    phase1_aux_class_acc_std: float = 0.0
+    phase1_aux_worst_class_acc: float = 0.0
+    phase1_aux_per_class_acc: dict[str, float] = field(default_factory=dict)
+
     final_test_acc: float = 0.0
     final_test_loss: float = 0.0
+    final_macro_f1: float = 0.0
     per_class_acc_std: float = 0.0
+    worst_class_acc: float = 0.0
+    server_gain_acc: float = 0.0
     per_class_acc: dict[str, float] = field(default_factory=dict)
+
+    # Non-IID & privacy diagnostics
+    contributors_per_class: dict[str, int] = field(default_factory=dict)
+    min_observed_class_contributors: int = 0
+    suppressed_classes: list[int] = field(default_factory=list)
     aggregation_stats: dict[str, Any] = field(default_factory=dict)
 
     def finalize_comm_metrics(self) -> None:
+        self.phase1_model_comm_mib = self.phase1_model_comm_bytes / MIB
         self.total_plaintext_mib = self.total_plaintext_bytes / MIB
         self.total_upload_ciphertext_mib = self.total_upload_ciphertext_bytes / MIB
         self.avg_upload_mib_per_client = self.total_upload_ciphertext_mib / max(
@@ -72,9 +105,47 @@ class ExperimentTelemetry:
             self.comm_ratio_vs_plaintext = (
                 self.total_upload_ciphertext_bytes / self.total_plaintext_bytes
             )
+        self.total_protocol_comm_mib = self.phase1_model_comm_mib + self.total_upload_ciphertext_mib
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _append_csv_row_safe(csv_path: Path, row: dict[str, Any]) -> None:
+    """Append a row to `csv_path`, upgrading the header cleanly if new columns were added."""
+    new_fields = list(row.keys())
+    if not csv_path.exists():
+        with csv_path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=new_fields)
+            writer.writeheader()
+            writer.writerow(row)
+        return
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        existing_fields = list(reader.fieldnames or [])
+        if existing_fields == new_fields:
+            existing_rows = None
+        else:
+            existing_rows = list(reader)
+
+    if existing_rows is None:
+        with csv_path.open("a", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=new_fields)
+            writer.writerow(row)
+        return
+
+    merged_fields = list(existing_fields)
+    for col in new_fields:
+        if col not in merged_fields:
+            merged_fields.append(col)
+
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=merged_fields, extrasaction="ignore")
+        writer.writeheader()
+        for prev in existing_rows:
+            writer.writerow(prev)
+        writer.writerow(row)
 
 
 def save_run_artifacts(
@@ -96,28 +167,47 @@ def save_run_artifacts(
     summary_csv = root / "summary.csv"
     row = {
         "run_name": telemetry.run_name,
+        "experiment_tag": telemetry.experiment_tag,
+        "training_mode": telemetry.training_mode,
+        "seed": telemetry.seed,
+        "dataset": telemetry.dataset_name,
+        "partition": telemetry.partition,
+        "dirichlet_alpha": telemetry.dirichlet_alpha if telemetry.partition == "dirichlet" else "iid",
+        "num_clients": telemetry.num_clients,
         "crypto": telemetry.crypto_scheme,
         "aggregation": telemetry.aggregation_method,
         "shamir_mode": telemetry.shamir_mode if telemetry.shamir_enabled else "disabled",
         "backbone": telemetry.backbone,
         "cut_layer": telemetry.cut_layer,
+        "bottleneck_channels": (
+            telemetry.bottleneck_channels if telemetry.bottleneck_channels is not None else "none"
+        ),
         "act_dim": telemetry.activation_dim,
+        "client_rounds": telemetry.client_rounds,
+        "server_epochs": telemetry.server_epochs,
+        "synth_per_proto": telemetry.synthetic_samples_per_prototype,
+        "min_class_contrib_cfg": telemetry.min_class_contributors,
+        "min_obs_class_contrib": telemetry.min_observed_class_contributors,
+        "suppressed_classes": len(telemetry.suppressed_classes),
+        "reused_p1_ckpt": int(telemetry.phase1_reused_checkpoint),
         "aux_acc": f"{telemetry.phase1_aux_test_acc:.4f}",
+        "aux_macro_f1": f"{telemetry.phase1_aux_macro_f1:.4f}",
+        "aux_worst_acc": f"{telemetry.phase1_aux_worst_class_acc:.4f}",
         "final_acc": f"{telemetry.final_test_acc:.4f}",
+        "final_macro_f1": f"{telemetry.final_macro_f1:.4f}",
+        "server_gain_acc": f"{telemetry.server_gain_acc:.4f}",
         "class_acc_std": f"{telemetry.per_class_acc_std:.4f}",
+        "worst_class_acc": f"{telemetry.worst_class_acc:.4f}",
+        "p1_model_mib": f"{telemetry.phase1_model_comm_mib:.3f}",
         "plain_mib": f"{telemetry.total_plaintext_mib:.3f}",
         "upload_mib": f"{telemetry.total_upload_ciphertext_mib:.3f}",
+        "total_proto_mib": f"{telemetry.total_protocol_comm_mib:.3f}",
         "comm_ratio": f"{telemetry.comm_ratio_vs_plaintext:.3f}",
         "enc_sec": f"{telemetry.phase2_encrypt_sec:.2f}",
         "agg_sec": f"{telemetry.phase2_aggregate_sec:.2f}",
         "dec_sec": f"{telemetry.phase2_decrypt_sec:.2f}",
         "total_sec": f"{telemetry.total_runtime_sec:.2f}",
     }
-    write_header = not summary_csv.exists()
-    with summary_csv.open("a", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(row.keys()))
-        if write_header:
-            writer.writeheader()
-        writer.writerow(row)
+    _append_csv_row_safe(summary_csv, row)
 
     return run_dir

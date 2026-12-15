@@ -11,7 +11,7 @@ import yaml
 
 @dataclass
 class DatasetConfig:
-    name: str = "cifar10"
+    name: str = "cifar10"  # "cifar10" | "cifar100"
     data_dir: str = "./data"
     num_classes: int = 10
     partition: str = "dirichlet"  # "iid" | "dirichlet"
@@ -73,6 +73,7 @@ class AggregationConfig:
     fed_kmeans_rounds: int = 2
     estimate_variance: bool = True
     synthetic_samples_per_prototype: int = 20
+    min_class_contributors: int = 1
     mixup_num_samples: int = 1000
     mixup_group_size: int = 3
     mixup_dirichlet_alpha: float = 1.0
@@ -86,6 +87,10 @@ class ExperimentConfig:
     use_multi_gpu: bool = True
     use_data_parallel: bool = True
     output_dir: str = "outputs"
+    training_mode: str = "ampere"  # "ampere" | "fedavg"
+    experiment_tag: str = ""
+    phase1_checkpoint_load: str | None = None
+    phase1_checkpoint_save: str | None = None
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     ampere: AmpereConfig = field(default_factory=AmpereConfig)
@@ -94,6 +99,10 @@ class ExperimentConfig:
     aggregation: AggregationConfig = field(default_factory=AggregationConfig)
 
     def validate(self) -> None:
+        if self.training_mode not in {"ampere", "fedavg"}:
+            raise ValueError(f"Unsupported training_mode: {self.training_mode}")
+        if self.dataset.name.lower() not in {"cifar10", "cifar100"}:
+            raise ValueError(f"Unsupported dataset.name: {self.dataset.name}")
         if self.dataset.partition not in {"iid", "dirichlet"}:
             raise ValueError(f"Unsupported partition: {self.dataset.partition}")
         if self.dataset.num_clients < 1:
@@ -106,9 +115,11 @@ class ExperimentConfig:
             raise ValueError(f"Unsupported crypto.scheme: {self.crypto.scheme}")
         if self.aggregation.method not in {"concat", "class_proto", "multi_proto", "mixup"}:
             raise ValueError(f"Unsupported aggregation.method: {self.aggregation.method}")
+        if self.aggregation.min_class_contributors < 1:
+            raise ValueError("aggregation.min_class_contributors must be >= 1")
         if self.aggregation.alignment not in {"shared_anchors", "fed_kmeans"}:
             raise ValueError(f"Unsupported aggregation.alignment: {self.aggregation.alignment}")
-        if self.shamir.enabled:
+        if self.shamir.enabled and self.training_mode == "ampere":
             if not (1 <= self.shamir.threshold <= self.shamir.num_custodians):
                 raise ValueError(
                     f"shamir.threshold ({self.shamir.threshold}) must be in "
@@ -123,7 +134,7 @@ class ExperimentConfig:
                 )
             if self.shamir.min_contributors < 1:
                 raise ValueError("shamir.min_contributors must be >= 1")
-        if self.aggregation.method == "mixup":
+        if self.training_mode == "ampere" and self.aggregation.method == "mixup":
             if self.aggregation.mixup_group_size > self.dataset.num_clients:
                 raise ValueError(
                     f"mixup_group_size ({self.aggregation.mixup_group_size}) cannot exceed "
@@ -184,13 +195,29 @@ def load_config(
     if overrides:
         merged = _apply_dot_overrides(merged, overrides)
 
+    dataset_dict = dict(merged.get("dataset", {}))
+    ds_name = str(dataset_dict.get("name", "cifar10")).lower()
+    if ds_name == "cifar100" and "num_classes" not in dataset_dict:
+        dataset_dict["num_classes"] = 100
+    elif ds_name == "cifar100" and dataset_dict.get("num_classes") == 10:
+        # Handle overriding dataset.name=cifar100 on top of base.yaml (which sets num_classes=10)
+        explicit_num_classes = any(
+            ov.split("=", 1)[0].strip() == "dataset.num_classes" for ov in (overrides or [])
+        )
+        if not explicit_num_classes:
+            dataset_dict["num_classes"] = 100
+
     cfg = ExperimentConfig(
         seed=merged.get("seed", 42),
         device=merged.get("device", "auto"),
         use_multi_gpu=merged.get("use_multi_gpu", True),
         use_data_parallel=merged.get("use_data_parallel", True),
         output_dir=merged.get("output_dir", "outputs"),
-        dataset=DatasetConfig(**merged.get("dataset", {})),
+        training_mode=merged.get("training_mode", "ampere"),
+        experiment_tag=merged.get("experiment_tag", ""),
+        phase1_checkpoint_load=merged.get("phase1_checkpoint_load", None),
+        phase1_checkpoint_save=merged.get("phase1_checkpoint_save", None),
+        dataset=DatasetConfig(**dataset_dict),
         model=ModelConfig(**merged.get("model", {})),
         ampere=AmpereConfig(**merged.get("ampere", {})),
         crypto=CryptoConfig(**merged.get("crypto", {})),
