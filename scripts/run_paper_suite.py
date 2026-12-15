@@ -24,6 +24,12 @@ Suites available via `--suites`:
   - r4_secagg: Mask-based Secure Aggregation (SecAgg) baseline on CIFAR-10 & CIFAR-100.
   - r5_paillier: Standalone B06 Threshold Paillier baseline (3 seeds, reuses p1 checkpoints).
   - r6_privacy_multi: Multi-seed privacy & feature-inversion benchmark (seeds 42, 43, 44).
+  - f1_ampere_fresh: Fresh 3-seed end-to-end Ampere runs (no Phase 1 ckpt reuse) for exact
+                     phase-specific wall-clock timing validation.
+  - f2_packed_strict: Packed CKKS strict policy (min_class_contributors=3) WITHOUT fallback
+                      on Dirichlet alpha=0.1 (isolates fallback gain from ciphertext packing).
+  - f1_privacy_whitebox: Multi-seed white-box refined inversion (refine_steps=50) + MIA AUC
+                         + visual reconstruction grid across seeds 42, 43, 44.
 """
 
 from __future__ import annotations
@@ -602,6 +608,47 @@ def build_experiment_plan(
                 )
             )
 
+    # ------------------------------------------------------------------
+    # F1 (High): Fresh 3-Seed End-to-End Ampere Timing (NO ckpt reuse)
+    # ------------------------------------------------------------------
+    if "f1_ampere_fresh" in suites:
+        for seed in seeds:
+            plan.append(
+                RunSpec(
+                    suite="f1_ampere_fresh",
+                    tag="F01_ampere_e2e_fresh",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=["aggregation.max_activations_per_client=null"],
+                    ckpt_key=None,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # F2 (High): Packed CKKS Strict Policy (k_min=3) WITHOUT Fallback
+    # ------------------------------------------------------------------
+    if "f2_packed_strict" in suites:
+        for seed in seeds:
+            plan.append(
+                RunSpec(
+                    suite="f2_packed_strict",
+                    tag="F02_alpha0.1_strict_k3_packed_no_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=none",
+                    ],
+                    ckpt_key=f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+
     return plan
 
 
@@ -627,6 +674,9 @@ def main() -> None:
             "r4_secagg",
             "r5_paillier",
             "r6_privacy_multi",
+            "f1_ampere_fresh",
+            "f2_packed_strict",
+            "f1_privacy_whitebox",
         ],
         help="Experiment suites to run (default: original p1..p4 + e1, e2; add r1..r6 for follow-ups).",
     )
@@ -772,29 +822,39 @@ def main() -> None:
                 raise
 
     # ------------------------------------------------------------------
-    # Priority 4 / R6: Privacy & Feature Inversion Evaluation (P01-P04)
+    # Priority 4 / R6 / F1: Privacy & Feature Inversion Evaluation (P01-P04 + MIA)
     # ------------------------------------------------------------------
-    if "p4" in args.suites or "r6_privacy_multi" in args.suites:
-        priv_seeds = list(args.seeds) if "r6_privacy_multi" in args.suites else [args.seeds[0]]
+    privacy_modes: list[tuple[str, list[int], int]] = []
+    if "p4" in args.suites:
+        privacy_modes.append(("single", [args.seeds[0]], args.privacy_refine_steps))
+    if "r6_privacy_multi" in args.suites:
+        privacy_modes.append(("multi", list(args.seeds), args.privacy_refine_steps))
+    if "f1_privacy_whitebox" in args.suites:
+        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+        privacy_modes.append(("whitebox", list(args.seeds), wb_steps))
+
+    for mode_name, priv_seeds, refine_steps in privacy_modes:
         per_seed_reports: list[dict[str, Any]] = []
         for priv_seed in priv_seeds:
-            is_single = len(priv_seeds) == 1 and "r6_privacy_multi" not in args.suites
-            priv_json = out_dir / (
-                "privacy_eval.json" if is_single else f"privacy_eval_s{priv_seed}.json"
-            )
-            priv_fig = out_dir / (
-                "privacy_reconstructions.png"
-                if is_single
-                else f"privacy_reconstructions_s{priv_seed}.png"
-            )
+            if mode_name == "single":
+                priv_json = out_dir / "privacy_eval.json"
+                priv_fig = out_dir / "privacy_reconstructions.png"
+            elif mode_name == "whitebox":
+                priv_json = out_dir / f"privacy_eval_whitebox_s{priv_seed}.json"
+                priv_fig = out_dir / f"privacy_reconstructions_whitebox_s{priv_seed}.png"
+            else:
+                priv_json = out_dir / f"privacy_eval_s{priv_seed}.json"
+                priv_fig = out_dir / f"privacy_reconstructions_s{priv_seed}.png"
+
             p1_ckpt = _ckpt_path(out_dir, f"cifar10_dir0.5_n5_cut3_bn16_r10_s{priv_seed}")
             if args.dry_run:
                 print(
-                    f"[P4] Would run privacy evaluation (seed={priv_seed}) using {p1_ckpt} -> {priv_json}"
+                    f"[P4-{mode_name}] Would run privacy evaluation (seed={priv_seed}, "
+                    f"refine_steps={refine_steps}) using {p1_ckpt} -> {priv_json}"
                 )
                 continue
             if not args.no_resume and priv_json.exists():
-                print(f"[P4] SKIP (done): {priv_json} already exists.")
+                print(f"[P4-{mode_name}] SKIP (done): {priv_json} already exists.")
                 with priv_json.open("r", encoding="utf-8") as fh:
                     per_seed_reports.append(json.load(fh))
                 continue
@@ -818,7 +878,7 @@ def main() -> None:
                 device=device,
                 num_targets_per_class=10,
                 decoder_epochs=args.privacy_decoder_epochs,
-                whitebox_refine_steps=args.privacy_refine_steps,
+                whitebox_refine_steps=refine_steps,
                 save_visual_path=priv_fig,
             )
             report["seed"] = priv_seed
@@ -826,9 +886,9 @@ def main() -> None:
             with priv_json.open("w", encoding="utf-8") as fh:
                 json.dump(report, fh, indent=2)
             per_seed_reports.append(report)
-            print(f"[P4] Saved privacy evaluation report to {priv_json}")
+            print(f"[P4-{mode_name}] Saved privacy evaluation report to {priv_json}")
 
-        if "r6_privacy_multi" in args.suites and not args.dry_run and per_seed_reports:
+        if mode_name in {"multi", "whitebox"} and not args.dry_run and per_seed_reports:
             import numpy as _np
 
             agg_regimes: dict[str, Any] = {}
@@ -842,18 +902,43 @@ def main() -> None:
                     "ssim_mean_across_seeds": float(_np.mean(ssim_means)),
                     "ssim_sd_across_seeds": float(_np.std(ssim_means, ddof=ddof)),
                 }
-            multi_path = out_dir / "privacy_eval_multiseed.json"
+            mia_summary: dict[str, Any] = {}
+            if all("membership_inference_audit" in r for r in per_seed_reports):
+                indiv_aucs = [
+                    r["membership_inference_audit"]["individual_activation_mia_auc"]
+                    for r in per_seed_reports
+                ]
+                ppav_aucs = [
+                    r["membership_inference_audit"]["ppav_class_mean_mia_auc"]
+                    for r in per_seed_reports
+                ]
+                ddof = 1 if len(per_seed_reports) > 1 else 0
+                mia_summary = {
+                    "individual_activation_mia_auc_mean": float(_np.mean(indiv_aucs)),
+                    "individual_activation_mia_auc_sd": float(_np.std(indiv_aucs, ddof=ddof)),
+                    "ppav_class_mean_mia_auc_mean": float(_np.mean(ppav_aucs)),
+                    "ppav_class_mean_mia_auc_sd": float(_np.std(ppav_aucs, ddof=ddof)),
+                }
+            multi_name = (
+                "privacy_eval_whitebox_multiseed.json"
+                if mode_name == "whitebox"
+                else "privacy_eval_multiseed.json"
+            )
+            multi_path = out_dir / multi_name
             with multi_path.open("w", encoding="utf-8") as fh:
                 json.dump(
                     {
+                        "mode": mode_name,
+                        "whitebox_refine_steps": refine_steps,
                         "seeds": priv_seeds,
                         "regimes": agg_regimes,
+                        "membership_inference": mia_summary,
                         "per_seed": per_seed_reports,
                     },
                     fh,
                     indent=2,
                 )
-            print(f"[P4] Saved multi-seed privacy summary to {multi_path}")
+            print(f"[P4-{mode_name}] Saved multi-seed privacy summary to {multi_path}")
 
 
 if __name__ == "__main__":

@@ -350,6 +350,91 @@ def _summarize_metric(values: torch.Tensor) -> dict[str, float]:
     }
 
 
+def _compute_roc_auc(y_true: np.ndarray, scores: np.ndarray) -> float:
+    """Compute exact ROC-AUC via rank statistics (no external dependency required)."""
+    y = np.asarray(y_true, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = np.argsort(s, kind="mergesort")
+    sorted_s = s[order]
+    sorted_y = y[order]
+    # Average ranks for ties (1-indexed)
+    ranks = np.empty(len(s), dtype=np.float64)
+    i = 0
+    while i < len(sorted_s):
+        j = i
+        while j + 1 < len(sorted_s) and sorted_s[j + 1] == sorted_s[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[i : j + 1] = avg_rank
+        i = j + 1
+    pos_rank_sum = float(np.sum(ranks[sorted_y == 1]))
+    return float((pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def _evaluate_membership_leakage(
+    member_acts: np.ndarray,
+    member_labels: np.ndarray,
+    nonmember_acts: np.ndarray,
+    nonmember_labels: np.ndarray,
+    class_means: dict[int, np.ndarray],
+) -> dict[str, Any]:
+    """Compare feature-space membership inference ROC-AUC for individual activations vs. PPAV means.
+
+    Scores each candidate sample by negative L2 distance to the released representation:
+      - Individual activations (Ampere / Decrypted CKKS Concat): distance to nearest released
+        client training activation z_j (members have exact 0.0 distance -> AUC ~ 1.0).
+      - PPAV Global Class Statistics: distance to the released global class mean mu_c
+        (cannot distinguish individual members from non-members -> AUC ~ 0.50).
+    """
+    m_flat = member_acts.reshape(len(member_acts), -1).astype(np.float32)
+    nm_flat = nonmember_acts.reshape(len(nonmember_acts), -1).astype(np.float32)
+
+    # 1. Individual-activation exposure: nearest-neighbor distance against released member pool
+    # For each member m_i, nearest neighbor in the released pool is itself (distance ~ 0.0)
+    # For each non-member nm_i, compute exact min L2 distance to member pool
+    pool_sq = np.sum(m_flat * m_flat, axis=1)
+    nm_sq = np.sum(nm_flat * nm_flat, axis=1)
+    # Pairwise squared distances (N_nm, N_pool)
+    dists_sq = np.maximum(nm_sq[:, None] + pool_sq[None, :] - 2.0 * (nm_flat @ m_flat.T), 0.0)
+    nm_min_l2 = np.sqrt(np.min(dists_sq, axis=1))
+    m_min_l2 = np.zeros(len(m_flat), dtype=np.float32)
+
+    y_true = np.concatenate([np.ones(len(m_flat)), np.zeros(len(nm_flat))])
+    indiv_scores = np.concatenate([-m_min_l2, -nm_min_l2])
+    indiv_auc = _compute_roc_auc(y_true, indiv_scores)
+
+    # 2. PPAV class-mean exposure: distance to released class mean mu_c
+    m_mean_l2 = np.array(
+        [
+            float(np.linalg.norm(m_flat[i] - class_means[int(member_labels[i])].reshape(-1)))
+            for i in range(len(m_flat))
+        ],
+        dtype=np.float64,
+    )
+    nm_mean_l2 = np.array(
+        [
+            float(np.linalg.norm(nm_flat[i] - class_means[int(nonmember_labels[i])].reshape(-1)))
+            for i in range(len(nm_flat))
+        ],
+        dtype=np.float64,
+    )
+    ppav_scores = np.concatenate([-m_mean_l2, -nm_mean_l2])
+    ppav_auc = _compute_roc_auc(y_true, ppav_scores)
+
+    return {
+        "num_members_eval": int(len(m_flat)),
+        "num_nonmembers_eval": int(len(nm_flat)),
+        "individual_activation_mia_auc": indiv_auc,
+        "ppav_class_mean_mia_auc": ppav_auc,
+        "member_dist_to_class_mean_avg": float(np.mean(m_mean_l2)),
+        "nonmember_dist_to_class_mean_avg": float(np.mean(nm_mean_l2)),
+    }
+
+
 def evaluate_privacy_regimes(
     cfg: ExperimentConfig,
     checkpoint_path: str | Path,
@@ -462,6 +547,8 @@ def evaluate_privacy_regimes(
         min_class_contributors=1,
     )
     uploads = []
+    all_member_acts: list[np.ndarray] = []
+    all_member_lbls: list[np.ndarray] = []
     with torch.no_grad():
         for cid in client_ids:
             c_acts, c_lbls = [], []
@@ -469,11 +556,15 @@ def evaluate_privacy_regimes(
                 feats = client_net(imgs.to(device)).detach().cpu().numpy().astype(np.float32)
                 c_acts.append(feats)
                 c_lbls.append(lbls.numpy().astype(np.int64))
+            cat_acts = np.concatenate(c_acts, axis=0)
+            cat_lbls = np.concatenate(c_lbls, axis=0)
+            all_member_acts.append(cat_acts)
+            all_member_lbls.append(cat_lbls)
             uploads.append(
                 aggregator.client_prepare(
                     client_id=cid,
-                    activations=np.concatenate(c_acts, axis=0),
-                    labels=np.concatenate(c_lbls, axis=0),
+                    activations=cat_acts,
+                    labels=cat_lbls,
                     crypto=ckks_backend,
                     pub_ctx=pub_ctx,
                     auth_key=auth_keys[cid],
@@ -541,6 +632,19 @@ def evaluate_privacy_regimes(
         act_shape=split_model.activation_shape, seed=cfg.seed
     )
 
+    # 5. Membership Inference (Feature-Distance MIA ROC-AUC) on balanced member/non-member sets
+    member_acts_full = np.concatenate(all_member_acts, axis=0)
+    member_lbls_full = np.concatenate(all_member_lbls, axis=0)
+    n_eval_mia = min(len(z_np), len(member_acts_full))
+    mia_member_idx = rng.choice(len(member_acts_full), size=n_eval_mia, replace=False)
+    mia_audit = _evaluate_membership_leakage(
+        member_acts=member_acts_full[mia_member_idx],
+        member_labels=member_lbls_full[mia_member_idx],
+        nonmember_acts=z_np[:n_eval_mia],
+        nonmember_labels=target_lbls.numpy()[:n_eval_mia],
+        class_means=class_means,
+    )
+
     if save_visual_path is not None:
         _save_comparison_grid(
             Path(save_visual_path),
@@ -587,6 +691,7 @@ def evaluate_privacy_regimes(
         "ssim_drop_ampere_to_ppav": float(
             torch.mean(p01_ssim).item() - torch.mean(p03_mean_ssim).item()
         ),
+        "membership_inference_audit": mia_audit,
         "P04_singleton_audit": singleton_audit,
     }
 

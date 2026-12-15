@@ -416,3 +416,102 @@ def test_remaining_suites_plan_generation() -> None:
     assert "R4_cifar10_secagg_class_proto" in tags
     assert "R4_cifar100_secagg_class_proto" in tags
     assert "B06_paillier_class_proto" in tags
+
+    f_plan = run_paper_suite.build_experiment_plan(
+        suites=["f1_ampere_fresh", "f2_packed_strict"],
+        seeds=[42, 43, 44],
+        paillier_workers=8,
+        skip_paillier=True,
+        include_fedavg_noniid=False,
+        cifar100_rounds=10,
+        cifar100_pilot=False,
+    )
+    f_tags = {spec.tag for spec in f_plan}
+    assert "F01_ampere_e2e_fresh" in f_tags
+    assert "F02_alpha0.1_strict_k3_packed_no_fallback" in f_tags
+    assert all(spec.ckpt_key is None for spec in f_plan if spec.tag == "F01_ampere_e2e_fresh")
+
+
+def test_membership_inference_leakage_and_secagg_dropout_audit() -> None:
+    from ppav.privacy.inversion import _evaluate_membership_leakage
+
+    rng = np.random.default_rng(11)
+    # Identically distributed members & non-members around 2 class means
+    members = np.concatenate(
+        [rng.normal(0.0, 1.0, (20, 4, 4, 4)), rng.normal(3.0, 1.0, (20, 4, 4, 4))], axis=0
+    ).astype(np.float32)
+    m_lbls = np.array([0] * 20 + [1] * 20, dtype=np.int64)
+    nonmembers = np.concatenate(
+        [rng.normal(0.0, 1.0, (20, 4, 4, 4)), rng.normal(3.0, 1.0, (20, 4, 4, 4))], axis=0
+    ).astype(np.float32)
+    nm_lbls = np.array([0] * 20 + [1] * 20, dtype=np.int64)
+    class_means = {
+        0: np.mean(members[m_lbls == 0], axis=0),
+        1: np.mean(members[m_lbls == 1], axis=0),
+    }
+
+    mia = _evaluate_membership_leakage(members, m_lbls, nonmembers, nm_lbls, class_means)
+    assert mia["individual_activation_mia_auc"] == pytest.approx(1.0)
+    assert 0.25 <= mia["ppav_class_mean_mia_auc"] <= 0.75
+
+    repo_root = Path(__file__).resolve().parents[1]
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_secagg_protocol  # type: ignore[import-not-found]
+
+    proto = audit_secagg_protocol.compute_bonawitz_protocol_bytes(num_clients=5, num_classes=10)
+    assert proto["interactive_rounds"] == 4
+    assert proto["payload_only_mib"] == pytest.approx(0.78125, abs=1e-3)
+
+    dropout = audit_secagg_protocol.run_live_dropout_comparison(
+        num_clients=5, num_classes=4, act_shape=(2, 2, 2), seed=42
+    )
+    assert dropout["secagg_without_round3_recovery"]["catastrophic_mask_failure"] is True
+
+
+def test_real_ckks_packed_suppression_zeros_suppressed_slot() -> None:
+    pytest.importorskip("tenseal")
+    from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
+    from ppav.shamir.custodian import DecryptionGate
+
+    rng = np.random.default_rng(55)
+    client_ids = ["uav_0", "uav_1", "uav_2"]
+    auth = DecryptionGate.generate_client_auth_keys(client_ids)
+    crypto = build_crypto_backend(
+        CryptoConfig(
+            scheme="ckks",
+            ckks_poly_modulus_degree=4096,
+            ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
+            ckks_global_scale_bits=40,
+        )
+    )
+    pub_ctx, secret = crypto.keygen()
+    gate = build_decryption_gate(
+        secret, pub_ctx, ShamirConfig(enabled=True, num_custodians=3, threshold=2, min_contributors=3), auth
+    )
+
+    act_shape = (8, 4, 4)  # 128 dims -> 2048 // 128 = 16 classes/ct (all 4 classes share 1 ct!)
+    # Class 0 appears ONLY on uav_0; classes 1,2,3 appear on all 3 clients
+    per_client = {}
+    for idx, cid in enumerate(client_ids):
+        cls_list = [0, 1, 2, 3] if idx == 0 else [1, 2, 3]
+        lbls = np.repeat(np.array(cls_list, dtype=np.int64), 2)
+        acts = rng.normal(loc=2.0, scale=0.2, size=(len(lbls), *act_shape)).astype(np.float32)
+        per_client[cid] = (acts, lbls)
+
+    agg = ClassProtoAggregator(
+        num_classes=4,
+        estimate_variance=True,
+        synthetic_samples_per_prototype=0,
+        min_class_contributors=3,
+        pack_classes=True,
+    )
+    uploads = [agg.client_prepare(c, *per_client[c], crypto, pub_ctx, auth[c], rng) for c in client_ids]
+    enc_agg = agg.server_aggregate(uploads, crypto, pub_ctx, rng)
+    dec = crypto.decrypt_batch_with_gate(
+        enc_agg.encrypted_vectors, pub_ctx=pub_ctx, gate=gate, manifest=enc_agg.manifest
+    )
+    # Suppressed class 0 shares group 0 with classes 1,2,3 -> slot 0 MUST decrypt to ~0
+    assert float(np.max(np.abs(dec[0][0]))) < 1e-4
+    assert float(np.max(np.abs(dec[1][0]))) < 1e-4

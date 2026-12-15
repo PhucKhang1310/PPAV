@@ -395,6 +395,10 @@ def _print_hypothesis_checks(grouped: dict[str, list[dict[str, Any]]]) -> None:
         "  6. CIFAR-100 Server Gain (D1 B05 - Aux):     "
         + _paired_diff("D1_cifar100_ppav_ckks", "D1_cifar100_ppav_ckks", "phase1_aux_test_acc", "final_test_acc")
     )
+    print(
+        "  7. Strict Fallback Gain (R3 - F02 Packed):   "
+        + _paired_diff("F02_alpha0.1_strict_k3_packed_no_fallback", "R3_alpha0.1_strict_k3_aux_fallback")
+    )
 
 
 def main() -> None:
