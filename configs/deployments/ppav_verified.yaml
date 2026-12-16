@@ -1,0 +1,27 @@
+# WP3 Deployment Mode 2: PPAV-Verified
+# Objective: Controlled statistical release with independent custodian homomorphic re-aggregation
+# verification, packed CKKS slot zeroing, strict contributor policy, and auxiliary fallback.
+experiment_tag: "PPAV_Verified"
+ampere:
+  server_classifier_mode: "deep_tail"
+  suppressed_class_fallback: "aux_probs"
+  prediction_fusion_mode: "none"
+crypto:
+  scheme: "ckks"
+aggregation:
+  method: "class_proto"
+  estimate_variance: true
+  covariance_mode: "diagonal"
+  synthetic_samples_per_prototype: 50
+  pack_classes: true
+  min_class_contributors: 3
+  min_class_samples: 10
+  max_client_class_share: 0.8
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "key_split"
+  min_contributors: 3
+  verify_aggregate: true
+  prevent_replay: true

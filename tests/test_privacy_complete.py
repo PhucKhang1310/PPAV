@@ -127,3 +127,8 @@ def test_complete_stats_privacy_eval_and_disambiguated_mia(tmp_path: Path, cov_m
     if cov_mode == "channel_shared":
         assert 0.0 <= mia["ppav_channel_cov_ll_mia_auc"] <= 1.0
         assert 0.0 <= mia["ppav_channel_cov_aux_lrt_mia_auc"] <= 1.0
+
+    mr = report["multi_release_cumulative_audit"]
+    assert mr["differencing_blocked_by_scope_guard"] is True
+    assert mr["unguarded_differencing_max_l2_err"] < 1e-4
+    assert set(mr["cumulative_mia_by_releases"].keys()) == {"R_1", "R_2", "R_5"}

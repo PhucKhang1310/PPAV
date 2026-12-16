@@ -50,6 +50,8 @@ def test_full_authorization_audit_positive_and_negative(scheme: str) -> None:
     if scheme == "ckks":
         pytest.importorskip("tenseal")
     report = run_authorization_audit(scheme=scheme, seed=42)
+    assert report["num_total"] == 10
+    assert report["num_passed"] == 10
     assert report["all_passed"] is True
     for chk_name, passed in report["checks"].items():
         assert passed is True, f"Check failed for scheme={scheme}: {chk_name}"

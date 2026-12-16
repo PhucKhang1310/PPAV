@@ -961,11 +961,11 @@ def build_experiment_plan(
             )
 
     # ------------------------------------------------------------------
-    # Tier 3 (OPTIONAL & SEPARATE): MobileNetV2 Backbone Generalization (T12-T13)
+    # Tier 3 (OPTIONAL & SEPARATE): MobileNetV2 Backbone Generalization (CIFAR-10 & CIFAR-100)
     # ------------------------------------------------------------------
     if "t3_mobilenet" in suites:
         for seed in seeds:
-            ck_mb = f"cifar10_dir0.5_n5_mobilenetv2_cut3_bn16_r10_s{seed}"
+            ck_mb10 = f"cifar10_dir0.5_n5_mobilenetv2_cut3_bn16_r10_s{seed}"
             mb_base = ["model.backbone=mobilenet_v2", "model.cut_layer=3", "model.bottleneck_channels=16"]
             plan.append(
                 RunSpec(
@@ -979,24 +979,23 @@ def build_experiment_plan(
                         "aggregation.pack_classes=true",
                         "aggregation.synthetic_samples_per_prototype=50",
                     ],
-                    ckpt_key=ck_mb,
+                    ckpt_key=ck_mb10,
                 )
             )
             plan.append(
                 RunSpec(
                     suite="t3_mobilenet",
-                    tag="T13b_mobilenetv2_ppav_ckks_channel_cov",
+                    tag="T13c_mobilenetv2_cifar10_ppav_linear",
                     seed=seed,
                     crypto_cfg="ckks",
                     agg_cfg="class_proto",
                     overrides=mb_base
                     + [
                         "aggregation.pack_classes=true",
-                        "aggregation.covariance_mode=channel_shared",
-                        f"aggregation.covariance_shrinkage={cov_shrinkage}",
                         "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.server_classifier_mode=linear_calib",
                     ],
-                    ckpt_key=ck_mb,
+                    ckpt_key=ck_mb10,
                 )
             )
             plan.append(
@@ -1007,7 +1006,426 @@ def build_experiment_plan(
                     crypto_cfg="none",
                     agg_cfg="concat",
                     overrides=mb_base + ["aggregation.max_activations_per_client=null"],
-                    ckpt_key=ck_mb,
+                    ckpt_key=ck_mb10,
+                )
+            )
+            # MobileNetV2 on CIFAR-100
+            ck_mb100 = f"cifar100_dir0.5_n5_mobilenetv2_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            mb100_base = mb_base + [
+                "dataset.name=cifar100",
+                "dataset.num_classes=100",
+                f"ampere.client_rounds={cifar100_rounds}",
+            ]
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T13_mobilenetv2_cifar100_ppav_ckks_packed",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=mb100_base
+                    + [
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                    ],
+                    ckpt_key=ck_mb100,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T13c_mobilenetv2_cifar100_ppav_linear",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=mb100_base
+                    + [
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck_mb100,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T12_mobilenetv2_cifar100_ampere_plain",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=mb100_base + ["aggregation.max_activations_per_client=null"],
+                    ckpt_key=ck_mb100,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # WP1: Policy-Aware Adaptive Prediction Fusion (Fixed, Confidence, Class-Specific)
+    # ------------------------------------------------------------------
+    if "wp1_fusion" in suites:
+        for seed in seeds:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            ck100 = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            ck01 = f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}"
+
+            for f_mode in ("fixed", "confidence", "class_specific"):
+                # CIFAR-10 (deep_tail + verified packed CKKS)
+                plan.append(
+                    RunSpec(
+                        suite="wp1_fusion",
+                        tag=f"WP1_cifar10_fusion_{f_mode}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            "aggregation.pack_classes=true",
+                            "aggregation.synthetic_samples_per_prototype=50",
+                            "ampere.server_classifier_mode=deep_tail",
+                            f"ampere.prediction_fusion_mode={f_mode}",
+                            "ampere.suppressed_class_fallback=aux_probs",
+                        ],
+                        ckpt_key=ck10,
+                    )
+                )
+                # CIFAR-100 (linear_calib + verified packed CKKS)
+                plan.append(
+                    RunSpec(
+                        suite="wp1_fusion",
+                        tag=f"WP1_cifar100_fusion_{f_mode}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            "dataset.name=cifar100",
+                            "dataset.num_classes=100",
+                            f"ampere.client_rounds={cifar100_rounds}",
+                            "aggregation.pack_classes=true",
+                            "aggregation.synthetic_samples_per_prototype=20",
+                            "ampere.server_classifier_mode=linear_calib",
+                            f"ampere.prediction_fusion_mode={f_mode}",
+                            "ampere.suppressed_class_fallback=aux_probs",
+                        ],
+                        ckpt_key=ck100,
+                    )
+                )
+
+            # Severe non-IID alpha=0.1: permissive & extended strict policy with confidence fusion
+            plan.append(
+                RunSpec(
+                    suite="wp1_fusion",
+                    tag="WP1_alpha0.1_fusion_confidence",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.prediction_fusion_mode=confidence",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck01,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp1_fusion",
+                    tag="WP1_alpha0.1_strict_ext_fusion_confidence",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.min_class_samples=10",
+                        "aggregation.max_client_class_share=0.8",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.prediction_fusion_mode=confidence",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck01,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # WP2: Better Statistical & Lightweight Classifiers (LDA, QDA, MLP, Aux-KD)
+    # ------------------------------------------------------------------
+    if "wp2_classifiers" in suites:
+        clf_specs = [
+            ("lda", "lda", "diagonal"),
+            ("qda", "qda", "channel_shared"),
+            ("mlp", "mlp_calib", "diagonal"),
+            ("aux_kd_deep", "aux_kd_deep", "diagonal"),
+            ("aux_kd_linear", "aux_kd_linear", "diagonal"),
+        ]
+        for seed in seeds:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            ck100 = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            for short_name, clf_mode, cov_m in clf_specs:
+                plan.append(
+                    RunSpec(
+                        suite="wp2_classifiers",
+                        tag=f"WP2_cifar10_{short_name}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            "aggregation.pack_classes=true",
+                            f"aggregation.covariance_mode={cov_m}",
+                            f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                            "aggregation.synthetic_samples_per_prototype=50",
+                            f"ampere.server_classifier_mode={clf_mode}",
+                        ],
+                        ckpt_key=ck10,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="wp2_classifiers",
+                        tag=f"WP2_cifar100_{short_name}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            "dataset.name=cifar100",
+                            "dataset.num_classes=100",
+                            f"ampere.client_rounds={cifar100_rounds}",
+                            "aggregation.pack_classes=true",
+                            f"aggregation.covariance_mode={cov_m}",
+                            f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                            "aggregation.synthetic_samples_per_prototype=20",
+                            f"ampere.server_classifier_mode={clf_mode}",
+                        ],
+                        ckpt_key=ck100,
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # WP3: Definitive Protected Deployments & Contributor Constraint Ablations
+    # ------------------------------------------------------------------
+    if "wp3_deployments" in suites:
+        for seed in seeds:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            ck100 = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            ck01 = f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}"
+
+            # 1. CIFAR-10 SecAgg + Linear Classifier (PPAV-Efficient)
+            plan.append(
+                RunSpec(
+                    suite="wp3_deployments",
+                    tag="WP3_cifar10_secagg_linear",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # 2. CIFAR-100 SecAgg + Linear Classifier (PPAV-Efficient)
+            plan.append(
+                RunSpec(
+                    suite="wp3_deployments",
+                    tag="WP3_cifar100_secagg_linear",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck100,
+                )
+            )
+            # 3. Verified Packed CKKS with extended strict policy at alpha=0.5 (PPAV-Verified)
+            plan.append(
+                RunSpec(
+                    suite="wp3_deployments",
+                    tag="WP3_cifar10_alpha0.5_verified_strict_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.min_class_samples=10",
+                        "aggregation.max_client_class_share=0.8",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # 4. Individual contributor constraint ablations at alpha=0.1
+            constraint_ablations = [
+                ("only_kmin3", 3, 1, 1.0),
+                ("only_nmin10", 1, 10, 1.0),
+                ("only_rho08", 1, 1, 0.8),
+                ("kmin3_nmin10", 3, 10, 1.0),
+            ]
+            for ab_name, k_min, n_min, rho_max in constraint_ablations:
+                plan.append(
+                    RunSpec(
+                        suite="wp3_deployments",
+                        tag=f"WP3_ablation_alpha0.1_{ab_name}",
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=[
+                            "dataset.partition=dirichlet",
+                            "dataset.dirichlet_alpha=0.1",
+                            "aggregation.pack_classes=true",
+                            f"aggregation.min_class_contributors={k_min}",
+                            f"aggregation.min_class_samples={n_min}",
+                            f"aggregation.max_client_class_share={rho_max}",
+                            "aggregation.synthetic_samples_per_prototype=50",
+                            "ampere.suppressed_class_fallback=aux_probs",
+                        ],
+                        ckpt_key=ck01,
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # WP6: Multi-Seed Statistical Reliability (10 seeds for matched 0.781 MiB, 5 for key configs)
+    # ------------------------------------------------------------------
+    if "wp6_multiseed" in suites:
+        seeds_10 = list(seeds)
+        seeds_5 = list(seeds[:5])
+        for seed in seeds_10:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            # Matched 0.781 MiB budget comparison across all provided seeds (e.g., 10 seeds)
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="R4_cifar10_secagg_class_proto",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=["aggregation.synthetic_samples_per_prototype=50"],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="T02b_ampere_comm_matched_secagg",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=[
+                        "aggregation.concat_sampling=class_balanced",
+                        "aggregation.concat_total_budget=200",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="WP3_cifar10_secagg_linear",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+        for seed in seeds_5:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            ck100 = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="T06_ablation_packed_verify_on",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "shamir.verify_aggregate=true",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="WP1_cifar10_fusion_confidence",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.prediction_fusion_mode=confidence",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="WP3_cifar10_alpha0.5_verified_strict_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.min_class_samples=10",
+                        "aggregation.max_client_class_share=0.8",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="WP3_cifar100_secagg_linear",
+                    seed=seed,
+                    crypto_cfg="secagg",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck100,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="wp6_multiseed",
+                    tag="T03b_cifar100_stat_linear_calib",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck100,
                 )
             )
 
@@ -1046,6 +1464,10 @@ def main() -> None:
             "t2_covariance",
             "t2_privacy_cov",
             "t3_mobilenet",
+            "wp1_fusion",
+            "wp2_classifiers",
+            "wp3_deployments",
+            "wp6_multiseed",
         ],
         help="Experiment suites to run (t3_mobilenet is optional and separate from core tiers).",
     )

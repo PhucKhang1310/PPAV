@@ -27,13 +27,28 @@ class TrainingServer:
         cfg: AmpereConfig,
         device: torch.device,
         gpu_ids: list[int] | None = None,
+        teacher_head: nn.Module | None = None,
+        kd_alpha: float = 0.0,
+        kd_temperature: float = 2.0,
+        suppressed_classes: list[int] | None = None,
     ) -> list[dict[str, float]]:
-        """Train `server_net` in plaintext on decrypted activations (hard or soft labels).
+        """Train `server_net` in plaintext on decrypted activations (hard, soft, or aux-KD).
 
         When `gpu_ids` contains 2+ CUDA devices (e.g. Kaggle T4 x2), wraps `server_net`
         in `nn.DataParallel` for Phase 3 training and cleanly unwraps afterwards.
         """
         base_net = self.server_net.to(device).train()
+        use_kd = teacher_head is not None and float(kd_alpha) > 0.0
+        kd_w = float(np.clip(kd_alpha, 0.0, 1.0)) if use_kd else 0.0
+        kd_temp = max(float(kd_temperature), 1e-3)
+        elig_idx_t: torch.Tensor | None = None
+        if use_kd and teacher_head is not None:
+            teacher_head.to(device).eval()
+            if suppressed_classes:
+                sup_set = set(int(c) for c in suppressed_classes)
+                cov_list = [c for c in range(self.num_classes) if c not in sup_set]
+                if cov_list:
+                    elig_idx_t = torch.tensor(cov_list, device=device, dtype=torch.long)
 
         x_tensor = torch.from_numpy(dataset.activations.astype(np.float32, copy=False))
         use_soft = dataset.soft_labels is not None
@@ -92,9 +107,27 @@ class TrainingServer:
                 logits = train_model(acts)
                 if use_soft:
                     log_probs = F.log_softmax(logits, dim=1)
-                    loss = -(targets * log_probs).sum(dim=1).mean()
+                    ce_loss = -(targets * log_probs).sum(dim=1).mean()
                 else:
-                    loss = hard_criterion(logits, targets)
+                    ce_loss = hard_criterion(logits, targets)
+
+                if use_kd and teacher_head is not None:
+                    with torch.no_grad():
+                        t_logits = teacher_head(acts)
+                    if elig_idx_t is not None:
+                        t_sub = t_logits[:, elig_idx_t]
+                        s_sub = logits[:, elig_idx_t]
+                    else:
+                        t_sub = t_logits
+                        s_sub = logits
+                    t_probs = F.softmax(t_sub / kd_temp, dim=1)
+                    s_log_probs = F.log_softmax(s_sub / kd_temp, dim=1)
+                    kd_loss = F.kl_div(s_log_probs, t_probs, reduction="batchmean") * (
+                        kd_temp * kd_temp
+                    )
+                    loss = (1.0 - kd_w) * ce_loss + kd_w * kd_loss
+                else:
+                    loss = ce_loss
 
                 loss.backward()
                 optimizer.step()

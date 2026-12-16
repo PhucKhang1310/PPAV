@@ -30,13 +30,26 @@ from ppav.sfl.orchestrator import AmpereSFLOrchestrator  # noqa: E402
 
 def test_experiment_preset_yaml_files_load_and_validate() -> None:
     validated = validate_preset_configs()
-    assert len(validated) >= 4
+    assert len(validated) >= 7
+    assert "deployments/ppav_efficient.yaml" in validated
+    assert "deployments/ppav_verified.yaml" in validated
+    assert "deployments/ppav_enhanced.yaml" in validated
     assert all(validated.values())
 
 
 def test_new_tier_suites_plan_and_reuse_existing_checkpoints() -> None:
     plan = build_experiment_plan(
-        suites=["t1_baselines", "t1_verify_ablation", "t2_cov_shrinkage", "t2_covariance", "t3_mobilenet"],
+        suites=[
+            "t1_baselines",
+            "t1_verify_ablation",
+            "t2_cov_shrinkage",
+            "t2_covariance",
+            "t3_mobilenet",
+            "wp1_fusion",
+            "wp2_classifiers",
+            "wp3_deployments",
+            "wp6_multiseed",
+        ],
         seeds=[42, 43, 44],
         paillier_workers=4,
         skip_paillier=True,
@@ -60,6 +73,22 @@ def test_new_tier_suites_plan_and_reuse_existing_checkpoints() -> None:
         "T10_alpha0.1_channel_cov",
         "T12_mobilenetv2_ampere_plain",
         "T13_mobilenetv2_ppav_ckks_packed",
+        "T12_mobilenetv2_cifar100_ampere_plain",
+        "T13c_mobilenetv2_cifar100_ppav_linear",
+        "WP1_cifar10_fusion_fixed",
+        "WP1_cifar10_fusion_confidence",
+        "WP1_cifar10_fusion_class_specific",
+        "WP1_cifar100_fusion_confidence",
+        "WP1_alpha0.1_strict_ext_fusion_confidence",
+        "WP2_cifar100_lda",
+        "WP2_cifar100_qda",
+        "WP2_cifar100_mlp",
+        "WP2_cifar100_aux_kd_linear",
+        "WP3_cifar10_secagg_linear",
+        "WP3_cifar100_secagg_linear",
+        "WP3_cifar10_alpha0.5_verified_strict_fallback",
+        "WP3_ablation_alpha0.1_only_kmin3",
+        "WP3_ablation_alpha0.1_only_rho08",
     ]:
         assert expected in tags
 

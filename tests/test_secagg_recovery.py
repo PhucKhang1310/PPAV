@@ -15,12 +15,16 @@ if _SCRIPTS_DIR not in sys.path:
 from analyze_systems_bounds import (  # noqa: E402
     compute_operating_region,
     run_loopback_throttled_transfer,
+    run_wp5_five_scenario_emulation,
 )
 from audit_secagg_protocol import run_controlled_dropout_sweep  # noqa: E402
+from benchmark_edge_client import estimate_module_flops  # noqa: E402
+from ppav.config import ModelConfig  # noqa: E402
 from ppav.crypto.secagg_backend import (  # noqa: E402
     BonawitzSecAggProtocol,
     InsufficientSurvivorsError,
 )
+from ppav.models.split_backbone import build_split_model  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -102,3 +106,29 @@ def test_operating_region_and_loopback_emulation() -> None:
     )
     assert em["received_bytes"] == 65536
     assert em["emulated_network_sec"] > 0.0
+
+
+def test_wp5_five_scenario_emulation_and_client_flops() -> None:
+    scenarios = run_wp5_five_scenario_emulation(
+        num_clients=5,
+        num_classes=4,
+        act_shape=(4, 4, 4),
+        emulation_scale=0.01,
+        seed=42,
+    )
+    assert len(scenarios) == 5
+    assert [s["scenario"] for s in scenarios] == [
+        "Stable",
+        "Moderate",
+        "Constrained",
+        "Intermittent",
+        "Severe",
+    ]
+    for s in scenarios:
+        assert s["secagg_with_recovery"]["completed"] is True
+        assert s["secagg_with_recovery"]["max_l2_error"] < 1e-3
+
+    for bb in ("resnet18", "mobilenet_v2"):
+        split = build_split_model(ModelConfig(backbone=bb, cut_layer=3, bottleneck_channels=16))
+        flops = estimate_module_flops(split.client_net)
+        assert flops > 0

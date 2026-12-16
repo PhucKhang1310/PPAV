@@ -56,6 +56,9 @@ class ExperimentTelemetry:
     concat_sampling: str = "per_client_random"
     concat_total_budget: int | None = None
     server_classifier_mode: str = "deep_tail"
+    aux_kd_alpha: float = 0.0
+    prediction_fusion_mode: str = "none"
+    fusion_stats: dict[str, Any] = field(default_factory=dict)
     pack_classes: bool = False
     classes_per_ciphertext: int = 1
     cov_classes_per_ciphertext: int = 1
@@ -229,6 +232,8 @@ def save_run_artifacts(
             telemetry.concat_total_budget if telemetry.concat_total_budget is not None else "all"
         ),
         "server_clf_mode": telemetry.server_classifier_mode,
+        "aux_kd_alpha": f"{telemetry.aux_kd_alpha:.2f}",
+        "fusion_mode": telemetry.prediction_fusion_mode,
         "min_obs_class_contrib": telemetry.min_observed_class_contributors,
         "suppressed_classes": len(telemetry.suppressed_classes),
         "pack_classes": int(telemetry.pack_classes),

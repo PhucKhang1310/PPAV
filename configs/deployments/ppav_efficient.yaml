@@ -1,0 +1,24 @@
+# WP3 Deployment Mode 1: PPAV-Efficient
+# Objective: Minimal communication traffic via Bonawitz-style SecAgg + lightweight linear calibration.
+# Note: Pre-decryption homomorphic slot zeroing is specific to CKKS; SecAgg enforces cohort-level
+# quorum masking with Round-3 Shamir dropout recovery.
+experiment_tag: "PPAV_Efficient"
+ampere:
+  server_classifier_mode: "linear_calib"
+  suppressed_class_fallback: "aux_probs"
+  prediction_fusion_mode: "none"
+crypto:
+  scheme: "secagg"
+aggregation:
+  method: "class_proto"
+  estimate_variance: true
+  covariance_mode: "diagonal"
+  synthetic_samples_per_prototype: 50
+  pack_classes: false
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  min_contributors: 3
+  verify_aggregate: true
+  prevent_replay: true

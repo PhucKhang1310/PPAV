@@ -250,6 +250,11 @@ class KeyCustodian:
             )
 
         unique_contributors = set(manifest.contributor_ids)
+        if len(manifest.contributor_ids) != len(unique_contributors):
+            self.rejected_requests += 1
+            raise PolicyViolationError(
+                f"Custodian {self.custodian_id}: duplicate contributor_ids detected in manifest."
+            )
         if len(unique_contributors) < self.policy.min_contributors:
             self.rejected_requests += 1
             raise PolicyViolationError(
@@ -262,10 +267,22 @@ class KeyCustodian:
         if self.policy.require_attestations:
             verified_clients: set[str] = set()
             for att in manifest.attestations:
+                if att.client_id in verified_clients:
+                    self.rejected_requests += 1
+                    raise PolicyViolationError(
+                        f"Custodian {self.custodian_id}: duplicate attestation for client "
+                        f"'{att.client_id}'."
+                    )
                 if att.client_id not in self._client_auth_keys:
                     self.rejected_requests += 1
                     raise PolicyViolationError(
                         f"Custodian {self.custodian_id}: unknown client_id '{att.client_id}'."
+                    )
+                if att.client_id not in unique_contributors:
+                    self.rejected_requests += 1
+                    raise PolicyViolationError(
+                        f"Custodian {self.custodian_id}: attestation client '{att.client_id}' "
+                        f"does not match declared contributor cohort."
                     )
                 if manifest.session_id and att.session_id != manifest.session_id:
                     self.rejected_requests += 1

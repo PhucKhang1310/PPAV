@@ -861,6 +861,144 @@ def _compute_aux_class_stats(
     return aux_means, aux_vars, aux_chols
 
 
+def audit_multi_release_cumulative_leakage(
+    per_client_acts: dict[str, tuple[np.ndarray, np.ndarray]],
+    nonmember_acts: np.ndarray,
+    nonmember_labels: np.ndarray,
+    num_classes: int,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """WP4: Audit cumulative disclosure across multiple releases & cohort-differencing risk.
+
+    1. Verifies that PPAV's release_scope guard blocks single-client cohort differencing
+       (releasing cohort U then U \\ {uav_0} in the same scope).
+    2. Quantifies the exact differencing vulnerability if the guard were disabled: an
+       adversary subtracting the two unguarded class sums recovers uav_0's exact local
+       class sum (L2 error ~ 0).
+    3. Evaluates cumulative MIA AUC across R in {1, 2, 5} authorized releases over
+       independent/bootstrapped cohorts (max-score and sum-score accumulation across R).
+    """
+    rng = np.random.default_rng(seed)
+    client_ids = sorted(per_client_acts.keys())
+
+    # 1. Verify scope guard blocks overlapping single-client differencing
+    crypto = build_crypto_backend(CryptoConfig(scheme="none"))
+    pub_ctx, secret = crypto.keygen()
+    auth_keys = DecryptionGate.generate_client_auth_keys(client_ids)
+    pub_ctx.metadata["client_ids"] = list(client_ids)
+    pub_ctx.metadata["release_scope"] = "multi_release_fixed_scope"
+    shamir_cfg = ShamirConfig(
+        enabled=True,
+        num_custodians=3,
+        threshold=2,
+        min_contributors=min(3, len(client_ids)),
+        prevent_replay=True,
+    )
+    gate = build_decryption_gate(secret, pub_ctx, shamir_cfg, auth_keys)
+    agg = ClassProtoAggregator(
+        num_classes=num_classes, estimate_variance=True, synthetic_samples_per_prototype=0
+    )
+
+    pub_ctx.metadata["session_id"] = "mr_sess_full"
+    up_full = [agg.client_prepare(c, *per_client_acts[c], crypto, pub_ctx, auth_keys[c], rng) for c in client_ids]
+    enc_full = agg.server_aggregate(up_full, crypto, pub_ctx, rng)
+    _ = crypto.decrypt_batch_with_gate(
+        enc_full.encrypted_vectors,
+        pub_ctx=pub_ctx,
+        gate=gate,
+        manifest=enc_full.manifest,
+        verify_aggregate_fn=enc_full.verify_aggregate_fn,
+    )
+
+    differencing_blocked_by_scope_guard = False
+    if len(client_ids) >= 2:
+        pub_ctx.metadata["session_id"] = "mr_sess_minus_one"
+        up_sub = [
+            agg.client_prepare(c, *per_client_acts[c], crypto, pub_ctx, auth_keys[c], rng)
+            for c in client_ids[1:]
+        ]
+        enc_sub = agg.server_aggregate(up_sub, crypto, pub_ctx, rng)
+        try:
+            crypto.decrypt_batch_with_gate(
+                enc_sub.encrypted_vectors,
+                pub_ctx=pub_ctx,
+                gate=gate,
+                manifest=enc_sub.manifest,
+                verify_aggregate_fn=enc_sub.verify_aggregate_fn,
+            )
+        except PolicyViolationError:
+            differencing_blocked_by_scope_guard = True
+
+    # 2. Quantify unguarded differencing L2 error (why scope guard is mandatory)
+    u0_x, u0_y = per_client_acts[client_ids[0]]
+    diff_errors: list[float] = []
+    for cls in range(num_classes):
+        m0 = u0_y == cls
+        if not np.any(m0):
+            continue
+        true_u0_sum = np.sum(u0_x[m0].astype(np.float64), axis=0)
+        full_sum = sum(
+            np.sum(per_client_acts[c][0][per_client_acts[c][1] == cls].astype(np.float64), axis=0)
+            for c in client_ids
+            if np.any(per_client_acts[c][1] == cls)
+        )
+        rest_sum = sum(
+            np.sum(per_client_acts[c][0][per_client_acts[c][1] == cls].astype(np.float64), axis=0)
+            for c in client_ids[1:]
+            if np.any(per_client_acts[c][1] == cls)
+        )
+        diff_errors.append(float(np.linalg.norm((full_sum - rest_sum) - true_u0_sum)))
+
+    # 3. Cumulative MIA across R in {1, 2, 5} authorized releases (e.g., R independent snapshots)
+    all_m_acts = np.concatenate([per_client_acts[c][0] for c in client_ids], axis=0)
+    all_m_lbls = np.concatenate([per_client_acts[c][1] for c in client_ids], axis=0)
+    n_eval = min(len(nonmember_acts), len(all_m_acts))
+    m_idx = rng.choice(len(all_m_acts), size=n_eval, replace=False)
+    eval_m_x, eval_m_y = all_m_acts[m_idx], all_m_lbls[m_idx]
+    eval_nm_x, eval_nm_y = nonmember_acts[:n_eval], nonmember_labels[:n_eval]
+    y_true = np.concatenate([np.ones(n_eval), np.zeros(n_eval)])
+
+    cumulative_mia_by_releases: dict[str, dict[str, float]] = {}
+    release_m_scores: list[np.ndarray] = []
+    release_nm_scores: list[np.ndarray] = []
+    for r in range(1, 6):
+        # Each authorized release aggregates a random >= K_min subset (simulating multi-round churn)
+        sub_k = max(min(len(client_ids), 3), len(client_ids) - (r % max(len(client_ids) - 2, 1)))
+        chosen_c = rng.choice(client_ids, size=sub_k, replace=False).tolist()
+        rx = np.concatenate([per_client_acts[c][0] for c in chosen_c], axis=0)
+        ry = np.concatenate([per_client_acts[c][1] for c in chosen_c], axis=0)
+        r_means, r_vars = {}, {}
+        for cls in range(num_classes):
+            mask = ry == cls
+            if np.any(mask):
+                r_means[cls] = np.mean(rx[mask], axis=0, dtype=np.float64).astype(np.float32)
+                r_vars[cls] = np.maximum(np.var(rx[mask].astype(np.float64), axis=0), 1e-4).astype(
+                    np.float32
+                )
+            else:
+                r_means[cls] = np.zeros(all_m_acts.shape[1:], dtype=np.float32)
+                r_vars[cls] = np.ones(all_m_acts.shape[1:], dtype=np.float32)
+        release_m_scores.append(_diag_gaussian_loglik(eval_m_x, eval_m_y, r_means, r_vars))
+        release_nm_scores.append(_diag_gaussian_loglik(eval_nm_x, eval_nm_y, r_means, r_vars))
+
+        if r in (1, 2, 5):
+            # Attacker aggregates log-likelihood scores across all R observed releases
+            sum_m = np.sum(release_m_scores, axis=0)
+            sum_nm = np.sum(release_nm_scores, axis=0)
+            max_m = np.max(release_m_scores, axis=0)
+            max_nm = np.max(release_nm_scores, axis=0)
+            cumulative_mia_by_releases[f"R_{r}"] = {
+                "sum_ll_mia_auc": _compute_roc_auc(y_true, np.concatenate([sum_m, sum_nm])),
+                "max_ll_mia_auc": _compute_roc_auc(y_true, np.concatenate([max_m, max_nm])),
+            }
+
+    return {
+        "differencing_blocked_by_scope_guard": differencing_blocked_by_scope_guard,
+        "unguarded_differencing_max_l2_err": float(max(diff_errors)) if diff_errors else 0.0,
+        "cumulative_mia_by_releases": cumulative_mia_by_releases,
+    }
+
+
 def evaluate_privacy_regimes(
     cfg: ExperimentConfig,
     checkpoint_path: str | Path,
@@ -1032,6 +1170,7 @@ def evaluate_privacy_regimes(
         covariance_shrinkage=covariance_shrinkage,
     )
     uploads = []
+    per_client_extracted: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     all_member_acts: list[np.ndarray] = []
     all_member_lbls: list[np.ndarray] = []
     all_member_aux_losses: list[np.ndarray] = []
@@ -1054,6 +1193,7 @@ def evaluate_privacy_regimes(
                     all_member_aux_confs.append(a_confs.detach().cpu().numpy())
             cat_acts = np.concatenate(c_acts, axis=0)
             cat_lbls = np.concatenate(c_lbls, axis=0)
+            per_client_extracted[cid] = (cat_acts, cat_lbls)
             all_member_acts.append(cat_acts)
             all_member_lbls.append(cat_lbls)
             uploads.append(
@@ -1315,6 +1455,15 @@ def evaluate_privacy_regimes(
         nonmember_aux_confs=nm_aux_confs,
     )
 
+    # 6. WP4: Multi-Release Cumulative Disclosure & Differencing Guard Audit
+    multi_release_audit = audit_multi_release_cumulative_leakage(
+        per_client_acts=per_client_extracted,
+        nonmember_acts=z_np,
+        nonmember_labels=target_lbls.numpy(),
+        num_classes=bundle.num_classes,
+        seed=cfg.seed,
+    )
+
     if save_visual_path is not None:
         _save_comparison_grid(
             Path(save_visual_path),
@@ -1352,6 +1501,7 @@ def evaluate_privacy_regimes(
             torch.mean(p03_mean_psnr).item() - torch.mean(p00b_psnr).item()
         ),
         "membership_inference_audit": mia_audit,
+        "multi_release_cumulative_audit": multi_release_audit,
         "P04_singleton_audit": singleton_audit,
     }
 

@@ -68,15 +68,16 @@ def _hardware_info() -> dict[str, Any]:
 
 
 def validate_preset_configs() -> dict[str, bool]:
-    presets_dir = _REPO_ROOT / "configs" / "experiments"
     status: dict[str, bool] = {}
-    if not presets_dir.exists():
-        return status
     base = _REPO_ROOT / "configs" / "base.yaml"
     smc = _REPO_ROOT / "configs" / "paper_smc2027.yaml"
-    for yaml_file in sorted(presets_dir.glob("*.yaml")):
-        load_config([base, smc, yaml_file])
-        status[yaml_file.name] = True
+    for subdir in ("experiments", "deployments"):
+        presets_dir = _REPO_ROOT / "configs" / subdir
+        if not presets_dir.exists():
+            continue
+        for yaml_file in sorted(presets_dir.glob("*.yaml")):
+            load_config([base, smc, yaml_file])
+            status[f"{subdir}/{yaml_file.name}"] = True
     return status
 
 

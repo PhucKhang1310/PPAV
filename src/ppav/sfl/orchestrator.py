@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from ppav.aggregation.class_proto import sample_structured_gaussian
 from ppav.aggregation.concat import ConcatAggregator, compute_balanced_client_quotas
 from ppav.aggregation.multi_proto import MultiProtoAggregator, initialize_shared_anchors
 from ppav.aggregation.registry import build_aggregator
@@ -28,7 +29,8 @@ from ppav.shamir.custodian import DecryptionGate
 
 from .aggregator_server import AggregationServer, fedavg_state_dicts
 from .client import UAVClient
-from .stat_classifier import GaussianStatsClassifier, SyntheticLinearClassifier
+from .fusion import calibrate_fusion_parameters, evaluate_with_prediction_fusion
+from .stat_classifier import build_statistical_classifier
 from .training_server import TrainingServer
 
 
@@ -67,7 +69,7 @@ def resolve_device(device_str: str) -> torch.device:
 
 def _phase1_signature(cfg: ExperimentConfig, num_classes: int) -> dict[str, Any]:
     """Signature uniquely identifying a Phase 1 client training trajectory."""
-    return {
+    sig: dict[str, Any] = {
         "seed": int(cfg.seed),
         "dataset": cfg.dataset.name.lower(),
         "num_classes": int(num_classes),
@@ -86,6 +88,9 @@ def _phase1_signature(cfg: ExperimentConfig, num_classes: int) -> dict[str, Any]
         "client_momentum": float(cfg.ampere.client_momentum),
         "client_weight_decay": float(cfg.ampere.client_weight_decay),
     }
+    if cfg.dataset.val_fraction > 0.0:
+        sig["val_fraction"] = float(cfg.dataset.val_fraction)
+    return sig
 
 
 def _train_fedavg_client_local(
@@ -225,6 +230,14 @@ class AmpereSFLOrchestrator:
                 self.cfg.ampere.server_classifier_mode
                 if self.cfg.training_mode == "ampere"
                 else "deep_tail"
+            ),
+            aux_kd_alpha=(
+                self.cfg.ampere.aux_kd_alpha if self.cfg.training_mode == "ampere" else 0.0
+            ),
+            prediction_fusion_mode=(
+                self.cfg.ampere.prediction_fusion_mode
+                if self.cfg.training_mode == "ampere"
+                else "none"
             ),
             pack_classes=(
                 self.cfg.aggregation.pack_classes if self.cfg.training_mode == "ampere" else False
@@ -697,44 +710,144 @@ class AmpereSFLOrchestrator:
         # PHASE 3: Plaintext Server-Side Training (or Statistical Classifier) & Eval
         # ------------------------------------------------------------------
         clf_mode = self.cfg.ampere.server_classifier_mode
+        effective_kd_alpha = self.cfg.ampere.aux_kd_alpha
+        if clf_mode in {"aux_kd_deep", "aux_kd_linear"} and effective_kd_alpha <= 0.0:
+            effective_kd_alpha = 0.5
+        telemetry.aux_kd_alpha = float(effective_kd_alpha)
+
         t_p3 = time.perf_counter()
-        if clf_mode == "deep_tail":
+        if clf_mode in {"deep_tail", "aux_kd_deep"}:
             dp_ids = self.gpu_ids if (self.cfg.use_data_parallel and len(self.gpu_ids) > 1) else None
             train_server.train_on_activations(
-                server_dataset, self.cfg.ampere, self.device, gpu_ids=dp_ids
+                server_dataset,
+                self.cfg.ampere,
+                self.device,
+                gpu_ids=dp_ids,
+                teacher_head=split_model.aux_head if effective_kd_alpha > 0.0 else None,
+                kd_alpha=effective_kd_alpha,
+                kd_temperature=self.cfg.ampere.aux_kd_temperature,
+                suppressed_classes=telemetry.suppressed_classes,
             )
             active_server = train_server
-        elif clf_mode == "gaussian_nb":
-            if server_dataset.class_statistics is None:
-                raise ValueError(
-                    "ampere.server_classifier_mode='gaussian_nb' requires class_proto statistics."
-                )
-            stat_clf = GaussianStatsClassifier(
-                class_statistics=server_dataset.class_statistics,
+        elif clf_mode in {"gaussian_nb", "lda", "qda"}:
+            stat_clf = build_statistical_classifier(
+                mode=clf_mode,
+                dataset=server_dataset,
+                cfg=self.cfg.ampere,
                 num_classes=bundle.num_classes,
+                act_dim=split_model.activation_dim,
             ).to(self.device)
             active_server = TrainingServer(server_net=stat_clf, num_classes=bundle.num_classes)
-        elif clf_mode == "linear_calib":
-            lin_clf = SyntheticLinearClassifier(
-                act_dim=split_model.activation_dim,
+        elif clf_mode in {"linear_calib", "aux_kd_linear", "mlp_calib"}:
+            light_clf = build_statistical_classifier(
+                mode=clf_mode,
+                dataset=server_dataset,
+                cfg=self.cfg.ampere,
                 num_classes=bundle.num_classes,
+                act_dim=split_model.activation_dim,
             )
-            active_server = TrainingServer(server_net=lin_clf, num_classes=bundle.num_classes)
+            active_server = TrainingServer(server_net=light_clf, num_classes=bundle.num_classes)
             active_server.train_on_activations(
-                server_dataset, self.cfg.ampere, self.device, gpu_ids=None
+                server_dataset,
+                self.cfg.ampere,
+                self.device,
+                gpu_ids=None,
+                teacher_head=split_model.aux_head if effective_kd_alpha > 0.0 else None,
+                kd_alpha=effective_kd_alpha,
+                kd_temperature=self.cfg.ampere.aux_kd_temperature,
+                suppressed_classes=telemetry.suppressed_classes,
             )
         else:
             raise ValueError(f"Unsupported server_classifier_mode: {clf_mode}")
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
 
-        eval_res = active_server.evaluate_end_to_end(
-            split_model.client_net,
-            bundle.test_loader,
-            self.device,
-            aux_head=split_model.aux_head,
-            suppressed_classes=telemetry.suppressed_classes,
-            fallback_mode=self.cfg.ampere.suppressed_class_fallback,
-        )
+        fusion_mode = self.cfg.ampere.prediction_fusion_mode
+        if fusion_mode != "none":
+            cal_src = self.cfg.ampere.fusion_calibration_source
+            if cal_src == "auto":
+                cal_src = "val_loader" if bundle.val_loader is not None else "synthetic_val"
+
+            split_model.client_net.to(self.device).eval()
+            split_model.aux_head.to(self.device).eval()
+            active_server.server_net.to(self.device).eval()
+
+            val_aux_list: list[torch.Tensor] = []
+            val_srv_list: list[torch.Tensor] = []
+            val_tgt_list: list[torch.Tensor] = []
+            with torch.no_grad():
+                if cal_src == "val_loader" and bundle.val_loader is not None:
+                    for v_imgs, v_lbls in bundle.val_loader:
+                        v_feats = split_model.client_net(v_imgs.to(self.device))
+                        val_aux_list.append(split_model.aux_head(v_feats).detach().cpu())
+                        val_srv_list.append(active_server.server_net(v_feats).detach().cpu())
+                        val_tgt_list.append(v_lbls.detach().cpu())
+                elif cal_src == "synthetic_val" and server_dataset.class_statistics is not None:
+                    # Sample fresh disjoint synthetic validation activations from decrypted stats
+                    val_rng = np.random.default_rng(self.cfg.seed * 101 + 17)
+                    cs = server_dataset.class_statistics
+                    s_acts, s_lbls = [], []
+                    per_cls_val = 40 if bundle.num_classes <= 20 else 10
+                    for cls_id in cs["classes"]:
+                        if cs.get("has_variance", False) and cls_id in cs["stds"]:
+                            chol = cs["channel_chols"].get(cls_id) if cs.get("has_channel_cov") else None
+                            draws = sample_structured_gaussian(
+                                mean=cs["means"][cls_id],
+                                std=cs["stds"][cls_id],
+                                chol=chol,
+                                num_samples=per_cls_val,
+                                rng=val_rng,
+                            )
+                        else:
+                            draws = np.repeat(cs["means"][cls_id][None, ...], per_cls_val, axis=0)
+                        s_acts.append(draws)
+                        s_lbls.append(np.full((len(draws),), int(cls_id), dtype=np.int64))
+                    if s_acts:
+                        v_feats_all = torch.from_numpy(np.concatenate(s_acts, axis=0))
+                        v_lbls_all = torch.from_numpy(np.concatenate(s_lbls, axis=0))
+                        for start in range(0, len(v_feats_all), 128):
+                            fb = v_feats_all[start : start + 128].to(self.device)
+                            val_aux_list.append(split_model.aux_head(fb).detach().cpu())
+                            val_srv_list.append(active_server.server_net(fb).detach().cpu())
+                        val_tgt_list.append(v_lbls_all)
+
+            if val_aux_list:
+                val_aux_logits = torch.cat(val_aux_list, dim=0)
+                val_srv_logits = torch.cat(val_srv_list, dim=0)
+                val_targets = torch.cat(val_tgt_list, dim=0)
+            else:
+                val_aux_logits = torch.empty((0, bundle.num_classes))
+                val_srv_logits = torch.empty((0, bundle.num_classes))
+                val_targets = torch.empty((0,), dtype=torch.long)
+
+            fusion_params = calibrate_fusion_parameters(
+                mode=fusion_mode,
+                aux_logits=val_aux_logits,
+                srv_logits=val_srv_logits,
+                targets=val_targets,
+                num_classes=bundle.num_classes,
+                suppressed_classes=telemetry.suppressed_classes,
+                default_weight=self.cfg.ampere.fusion_weight,
+                default_gamma=self.cfg.ampere.fusion_confidence_gamma,
+                calibration_source=cal_src if val_aux_list else "none",
+            )
+            telemetry.fusion_stats = fusion_params.to_dict()
+            eval_res = evaluate_with_prediction_fusion(
+                client_net=split_model.client_net,
+                aux_head=split_model.aux_head,
+                server_net=active_server.server_net,
+                test_loader=bundle.test_loader,
+                device=self.device,
+                params=fusion_params,
+            )
+        else:
+            eval_res = active_server.evaluate_end_to_end(
+                split_model.client_net,
+                bundle.test_loader,
+                self.device,
+                aux_head=split_model.aux_head,
+                suppressed_classes=telemetry.suppressed_classes,
+                fallback_mode=self.cfg.ampere.suppressed_class_fallback,
+            )
         telemetry.final_test_acc = float(eval_res["accuracy"])
         telemetry.final_test_loss = float(eval_res["loss"])
         telemetry.final_macro_f1 = float(eval_res["macro_f1"])

@@ -7,6 +7,7 @@ import argparse
 from collections import defaultdict
 import csv
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -554,12 +555,78 @@ def main() -> None:
     print(f"\n[Assets] Generated CSVs, LaTeX tables, and figures under {assets_dir}")
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _student_t_two_sided_pvalue(t_stat: float, df: int) -> float:
+    """Exact two-sided Student-t p-value using regularized incomplete beta (no scipy needed)."""
+    if df < 1:
+        return 1.0
+    if not math.isfinite(t_stat):
+        return 0.0
+    x = float(df) / (float(df) + float(t_stat) * float(t_stat))
+    a = 0.5 * float(df)
+    b = 0.5
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        ib = bt * _betacf(a, b, x) / a
+    else:
+        ib = 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+    return float(max(0.0, min(1.0, ib)))
+
+
 def _generate_paired_comparisons(
     grouped: dict[str, list[dict[str, Any]]],
     assets_dir: Path,
 ) -> None:
-    """P08: Compute paired per-seed deltas, 95% t-CIs, and paired t-stats across matched checkpoints."""
+    """P08 & WP6: Paired per-seed deltas, 95% t-CIs, Cohen's d_z effect sizes & exact p-values."""
     pairs = [
+        ("R4_cifar10_secagg_class_proto", "T02b_ampere_comm_matched_secagg", "CIFAR-10 PPAV-SecAgg vs Ampere-200 (0.781 MiB)"),
+        ("WP3_cifar10_secagg_linear", "T02b_ampere_comm_matched_secagg", "CIFAR-10 SecAgg-Linear vs Ampere-200 (0.781 MiB)"),
+        ("WP3_cifar100_secagg_linear", "R1_cifar100_ppav_ckks_packed", "CIFAR-100 SecAgg-Linear vs CKKS-DeepTail"),
         ("T08_cifar10_channel_cov", "R1_cifar10_ppav_ckks_packed", "CIFAR-10 ChannelCov vs Diagonal"),
         ("T09_cifar100_channel_cov", "R1_cifar100_ppav_ckks_packed", "CIFAR-100 ChannelCov vs Diagonal"),
         ("T10_alpha0.1_channel_cov", "H01_alpha0.1_ppav_ckks", "Alpha=0.1 ChannelCov vs Diagonal"),
@@ -568,9 +635,24 @@ def _generate_paired_comparisons(
         ("R1_cifar10_ppav_ckks_packed", "T03_cifar10_stat_gaussian_nb", "PPAV DeepTail vs GaussianNB"),
         ("R1_cifar10_ppav_ckks_packed", "T03b_cifar10_stat_linear_calib", "PPAV DeepTail vs LinearCalib"),
         ("T06_ablation_packed_verify_on", "T06_ablation_packed_verify_off", "Custodian Verify ON vs OFF"),
+        ("WP1_cifar10_fusion_fixed", "T06_ablation_packed_verify_on", "CIFAR-10 Fusion-Fixed vs Verified DeepTail"),
+        ("WP1_cifar10_fusion_confidence", "T06_ablation_packed_verify_on", "CIFAR-10 Fusion-Confidence vs Verified DeepTail"),
+        ("WP1_cifar10_fusion_class_specific", "T06_ablation_packed_verify_on", "CIFAR-10 Fusion-ClassSpecific vs Verified DeepTail"),
+        ("WP1_cifar100_fusion_fixed", "T03b_cifar100_stat_linear_calib", "CIFAR-100 Fusion-Fixed vs LinearCalib"),
+        ("WP1_cifar100_fusion_confidence", "T03b_cifar100_stat_linear_calib", "CIFAR-100 Fusion-Confidence vs LinearCalib"),
+        ("WP1_cifar100_fusion_class_specific", "T03b_cifar100_stat_linear_calib", "CIFAR-100 Fusion-ClassSpecific vs LinearCalib"),
+        ("WP1_alpha0.1_strict_ext_fusion_confidence", "T06_alpha0.1_strict_k3_n10_rho08_fallback", "Alpha=0.1 Strict Fusion vs Fallback"),
+        ("WP2_cifar100_lda", "R1_cifar100_ppav_ckks_packed", "CIFAR-100 LDA vs DeepTail"),
+        ("WP2_cifar100_mlp", "R1_cifar100_ppav_ckks_packed", "CIFAR-100 MLP vs DeepTail"),
+        ("WP2_cifar100_aux_kd_linear", "T03b_cifar100_stat_linear_calib", "CIFAR-100 Aux-KD Linear vs LinearCalib"),
+        ("T13_mobilenetv2_ppav_ckks_packed", "T12_mobilenetv2_ampere_plain", "MobileNetV2 CIFAR-10 PPAV vs Ampere"),
+        ("T13c_mobilenetv2_cifar100_ppav_linear", "T12_mobilenetv2_cifar100_ampere_plain", "MobileNetV2 CIFAR-100 PPAV-Linear vs Ampere"),
     ]
-    # Exact two-sided 95% t critical values for df = 1..10
-    t_crit_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
+    # Exact two-sided 95% t critical values for df = 1..15
+    t_crit_95 = {
+        1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    }
 
     rows: list[dict[str, Any]] = []
     json_out: list[dict[str, Any]] = []
@@ -591,23 +673,37 @@ def _generate_paired_comparisons(
             ],
             dtype=np.float64,
         )
+        deltas_worst = np.array(
+            [
+                (runs_a[s].get("worst_class_acc", 0.0) - runs_b[s].get("worst_class_acc", 0.0)) * 100.0
+                for s in common_seeds
+            ],
+            dtype=np.float64,
+        )
         n = len(common_seeds)
         mean_d = float(np.mean(deltas_acc))
         sd_d = float(np.std(deltas_acc, ddof=1)) if n > 1 else 0.0
         se_d = sd_d / np.sqrt(n) if n > 1 else 0.0
         t_val = mean_d / se_d if se_d > 1e-12 else 0.0
+        cohens_dz = mean_d / sd_d if sd_d > 1e-12 else 0.0
+        p_val = _student_t_two_sided_pvalue(t_val, n - 1) if n > 1 else 1.0
         ci_half = t_crit_95.get(n - 1, 1.96) * se_d if n > 1 else 0.0
 
         row = {
             "comparison": label,
             "method_a": tag_a,
             "method_b": tag_b,
+            "n_paired": n,
             "paired_seeds": ",".join(str(s) for s in common_seeds),
             "delta_acc_pp_mean": f"{mean_d:+.2f}",
             "delta_acc_pp_sd": f"{sd_d:.2f}",
-            "ci95_half_pp": f"{ci_half:.2f}",
-            "paired_t_stat": f"{t_val:.3f}",
+            "ci95_low_pp": f"{mean_d - ci_half:+.2f}",
+            "ci95_high_pp": f"{mean_d + ci_half:+.2f}",
+            "cohens_dz": f"{cohens_dz:+.3f}",
+            "paired_t_stat": f"{t_val:+.3f}",
+            "p_value_two_sided": f"{p_val:.4f}",
             "delta_macro_f1_pp_mean": f"{float(np.mean(deltas_f1)):+.2f}",
+            "delta_worst_cls_pp_mean": f"{float(np.mean(deltas_worst)):+.2f}",
         }
         rows.append(row)
         json_out.append(

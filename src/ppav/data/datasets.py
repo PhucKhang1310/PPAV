@@ -52,6 +52,7 @@ class DatasetBundle:
     num_classes: int = 10
     dataset_name: str = "cifar10"
     contributors_per_class: dict[int, int] = field(default_factory=dict)
+    val_loader: DataLoader | None = None
 
     def __post_init__(self) -> None:
         if not self.contributors_per_class and self.partition_summary:
@@ -108,7 +109,44 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
 
     labels = np.asarray(train_dataset_aug.targets, dtype=np.int64)
 
-    if cfg.partition == "iid":
+    # Optional stratified held-out validation split carved from train set (test set stays untouched)
+    val_loader: DataLoader | None = None
+    if cfg.val_fraction > 0.0:
+        val_rng = np.random.default_rng(seed * 97 + 13)
+        train_pool_indices: list[int] = []
+        val_indices: list[int] = []
+        for cls in range(num_classes):
+            cls_idx = np.where(labels == cls)[0]
+            perm = val_rng.permutation(cls_idx)
+            n_val = max(1, int(round(len(perm) * cfg.val_fraction)))
+            val_indices.extend(perm[:n_val].tolist())
+            train_pool_indices.extend(perm[n_val:].tolist())
+        train_pool_arr = np.asarray(sorted(train_pool_indices), dtype=np.int64)
+        pool_labels = labels[train_pool_arr]
+        if cfg.partition == "iid":
+            rel_splits = partition_iid(
+                pool_labels,
+                num_clients=cfg.num_clients,
+                seed=seed,
+                max_samples_per_client=cfg.max_samples_per_client,
+            )
+        else:
+            rel_splits = partition_dirichlet(
+                pool_labels,
+                num_clients=cfg.num_clients,
+                alpha=cfg.dirichlet_alpha,
+                seed=seed,
+                max_samples_per_client=cfg.max_samples_per_client,
+            )
+        splits = [train_pool_arr[s] for s in rel_splits]
+        val_loader = DataLoader(
+            Subset(train_dataset_clean, sorted(val_indices)),
+            batch_size=cfg.batch_size * 2,
+            shuffle=False,
+            num_workers=cfg.num_workers,
+            pin_memory=True,
+        )
+    elif cfg.partition == "iid":
         splits = partition_iid(
             labels,
             num_clients=cfg.num_clients,
@@ -167,6 +205,7 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
         num_classes=num_classes,
         dataset_name=name,
         contributors_per_class=contributors,
+        val_loader=val_loader,
     )
 
 

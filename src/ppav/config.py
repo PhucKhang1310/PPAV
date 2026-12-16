@@ -20,6 +20,7 @@ class DatasetConfig:
     batch_size: int = 64
     num_workers: int = 2
     max_samples_per_client: int | None = None
+    val_fraction: float = 0.0  # Optional held-out validation split from training set (0.0 keeps legacy behavior)
 
 
 @dataclass
@@ -44,7 +45,16 @@ class AmpereConfig:
     server_momentum: float = 0.9
     server_weight_decay: float = 5.0e-4
     suppressed_class_fallback: str = "none"  # "none" | "aux_probs" | "aux_logits"
-    server_classifier_mode: str = "deep_tail"  # "deep_tail" | "gaussian_nb" | "linear_calib"
+    server_classifier_mode: str = "deep_tail"  # "deep_tail" | "gaussian_nb" | "linear_calib" | "lda" | "qda" | "mlp_calib" | "aux_kd_deep" | "aux_kd_linear"
+    aux_kd_alpha: float = 0.0  # Weight in [0, 1] for aux-head knowledge distillation loss
+    aux_kd_temperature: float = 2.0  # Distillation temperature T > 0
+    stat_reg_alpha: float = 0.1  # Shrinkage/regularization weight for LDA/QDA classifiers
+    mlp_hidden_dim: int = 256  # Hidden width for lightweight mlp_calib classifier
+    mlp_dropout: float = 0.2  # Dropout rate for mlp_calib classifier
+    prediction_fusion_mode: str = "none"  # "none" | "fixed" | "confidence" | "class_specific"
+    fusion_weight: float = 0.5  # Fixed server weight w in [0, 1] (or prior center for class_specific)
+    fusion_calibration_source: str = "auto"  # "auto" | "val_loader" | "synthetic_val" | "none"
+    fusion_confidence_gamma: float = 1.0  # Sharpness exponent for confidence-based fusion
 
 
 @dataclass
@@ -125,13 +135,41 @@ class ExperimentConfig:
             raise ValueError("model.cut_layer must be 1, 2, or 3")
         if self.model.aux_pool_size < 1:
             raise ValueError("model.aux_pool_size must be >= 1")
+        if not (0.0 <= self.dataset.val_fraction < 0.5):
+            raise ValueError("dataset.val_fraction must be in [0.0, 0.5)")
         if self.ampere.suppressed_class_fallback not in {"none", "aux_probs", "aux_logits"}:
             raise ValueError(
                 f"Unsupported ampere.suppressed_class_fallback: {self.ampere.suppressed_class_fallback}"
             )
-        if self.ampere.server_classifier_mode not in {"deep_tail", "gaussian_nb", "linear_calib"}:
+        valid_clf_modes = {
+            "deep_tail",
+            "gaussian_nb",
+            "linear_calib",
+            "lda",
+            "qda",
+            "mlp_calib",
+            "aux_kd_deep",
+            "aux_kd_linear",
+        }
+        if self.ampere.server_classifier_mode not in valid_clf_modes:
             raise ValueError(
                 f"Unsupported ampere.server_classifier_mode: {self.ampere.server_classifier_mode}"
+            )
+        if not (0.0 <= self.ampere.aux_kd_alpha <= 1.0):
+            raise ValueError("ampere.aux_kd_alpha must be in [0.0, 1.0]")
+        if self.ampere.aux_kd_temperature <= 0.0:
+            raise ValueError("ampere.aux_kd_temperature must be > 0.0")
+        if not (0.0 <= self.ampere.stat_reg_alpha <= 1.0):
+            raise ValueError("ampere.stat_reg_alpha must be in [0.0, 1.0]")
+        if self.ampere.prediction_fusion_mode not in {"none", "fixed", "confidence", "class_specific"}:
+            raise ValueError(
+                f"Unsupported ampere.prediction_fusion_mode: {self.ampere.prediction_fusion_mode}"
+            )
+        if not (0.0 <= self.ampere.fusion_weight <= 1.0):
+            raise ValueError("ampere.fusion_weight must be in [0.0, 1.0]")
+        if self.ampere.fusion_calibration_source not in {"auto", "val_loader", "synthetic_val", "none"}:
+            raise ValueError(
+                f"Unsupported ampere.fusion_calibration_source: {self.ampere.fusion_calibration_source}"
             )
         if self.crypto.scheme not in {"none", "paillier", "ckks", "secagg"}:
             raise ValueError(f"Unsupported crypto.scheme: {self.crypto.scheme}")

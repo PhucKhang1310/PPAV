@@ -20,13 +20,32 @@ import csv
 import json
 from pathlib import Path
 import socket
+import sys
 import threading
 import time
 from typing import Any
 
 import numpy as np
 
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from ppav.aggregation.class_proto import ClassProtoAggregator  # noqa: E402
+from ppav.config import CryptoConfig, ShamirConfig  # noqa: E402
+from ppav.crypto.registry import build_crypto_backend, build_decryption_gate  # noqa: E402
+from ppav.crypto.secagg_backend import BonawitzSecAggProtocol, InsufficientSurvivorsError  # noqa: E402
+from ppav.shamir.custodian import DecryptionGate, PolicyViolationError  # noqa: E402
+
 MIB = float(1024 * 1024)
+
+WP5_NETWORK_SCENARIOS: list[dict[str, Any]] = [
+    {"name": "Stable", "bandwidth_mbps": 100.0, "rtt_ms": 10.0, "dropout_rate": 0.0},
+    {"name": "Moderate", "bandwidth_mbps": 20.0, "rtt_ms": 50.0, "dropout_rate": 0.0},
+    {"name": "Constrained", "bandwidth_mbps": 5.0, "rtt_ms": 100.0, "dropout_rate": 0.0},
+    {"name": "Intermittent", "bandwidth_mbps": 5.0, "rtt_ms": 100.0, "dropout_rate": 0.2},
+    {"name": "Severe", "bandwidth_mbps": 1.0, "rtt_ms": 200.0, "dropout_rate": 0.4},
+]
 
 
 def _load_recorded_method_profiles(results_dir: Path) -> dict[str, dict[str, float]]:
@@ -262,6 +281,196 @@ def run_loopback_throttled_transfer(
     }
 
 
+def run_wp5_five_scenario_emulation(
+    num_clients: int = 5,
+    num_classes: int = 10,
+    act_shape: tuple[int, ...] = (16, 8, 8),
+    emulation_scale: float = 0.05,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """WP5-B: Emulate all 5 controlled network scenarios with real SecAgg recovery & Packed CKKS.
+
+    Executes the actual cryptographic protocols (Bonawitz 4-round SecAgg with Shamir recovery,
+    Packed CKKS 1-round + custodian verification, and Ampere FP32 transfer) and measures real
+    throttled localhost TCP transfer time, total bidirectional traffic, completion, and L2 error.
+    """
+    rng = np.random.default_rng(seed)
+    client_ids = [f"uav_{i}" for i in range(num_clients)]
+    threshold = max(3, int(np.ceil(0.6 * num_clients)))
+    auth_keys = DecryptionGate.generate_client_auth_keys(client_ids)
+
+    per_client: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    dense_stats: dict[str, np.ndarray] = {}
+    for idx, cid in enumerate(client_ids):
+        lbls = np.repeat(np.arange(num_classes, dtype=np.int64), 3)
+        acts = rng.normal(loc=0.5 + 0.1 * idx, scale=0.25, size=(len(lbls), *act_shape)).astype(
+            np.float32
+        )
+        per_client[cid] = (acts, lbls)
+        dense = np.zeros((2, num_classes, *act_shape), dtype=np.float32)
+        for cls in range(num_classes):
+            sub = acts[lbls == cls].astype(np.float64)
+            dense[0, cls] = np.sum(sub, axis=0).astype(np.float32)
+            dense[1, cls] = np.sum(sub * sub, axis=0).astype(np.float32)
+        dense_stats[cid] = dense
+
+    bonawitz = BonawitzSecAggProtocol(precision_bits=24)
+    try:
+        ckks = build_crypto_backend(
+            CryptoConfig(
+                scheme="ckks",
+                ckks_poly_modulus_degree=8192,
+                ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
+                ckks_global_scale_bits=40,
+            )
+        )
+        ckks_avail = True
+    except ImportError:
+        ckks = None
+        ckks_avail = False
+
+    results: list[dict[str, Any]] = []
+    for sc in WP5_NETWORK_SCENARIOS:
+        sc_name = str(sc["name"])
+        bw = float(sc["bandwidth_mbps"])
+        rtt = float(sc["rtt_ms"])
+        drop_rate = float(sc["dropout_rate"])
+        n_drop = int(round(num_clients * drop_rate))
+        dropped = client_ids[num_clients - n_drop :] if n_drop > 0 else []
+        surviving = [c for c in client_ids if c not in set(dropped)]
+
+        true_surv_dense = sum(dense_stats[c] for c in surviving)
+        surv_x = np.concatenate([per_client[c][0] for c in surviving], axis=0)
+        surv_y = np.concatenate([per_client[c][1] for c in surviving], axis=0)
+        true_means = {c: np.mean(surv_x[surv_y == c], axis=0) for c in range(num_classes)}
+
+        # 1. Bonawitz SecAgg WITH Round-3 Shamir recovery
+        sa_ok = False
+        sa_err = None
+        sa_comp_sec = 0.0
+        sa_bidir_bytes = 0
+        sa_net_em = None
+        try:
+            sa_res = bonawitz.run_protocol(
+                client_vectors=dense_stats,
+                threshold=threshold,
+                dropped_round2_ids=dropped,
+                tag=f"wp5_{sc_name}",
+            )
+            sa_ok = True
+            sa_err = float(np.linalg.norm(sa_res["recovered_aggregate"] - true_surv_dense))
+            sa_comp_sec = float(sa_res["total_compute_sec"])
+            sa_bidir_bytes = int(sa_res["total_protocol_traffic_bytes"])
+            sa_net_em = run_loopback_throttled_transfer(
+                total_bytes=max(int(sa_bidir_bytes * emulation_scale), 4096),
+                bandwidth_mbps=bw,
+                rtt_ms=rtt,
+                num_rounds=4,
+            )
+        except InsufficientSurvivorsError:
+            pass
+
+        # 2. Packed CKKS (1 asynchronous round + custodian verification)
+        ck_ok = False
+        ck_err = None
+        ck_comp_sec = 0.0
+        ck_bidir_bytes = 0
+        ck_net_em = None
+        if ckks_avail and ckks is not None:
+            t_ck = time.perf_counter()
+            ck_pub, ck_sec = ckks.keygen()
+            ck_pub.metadata["client_ids"] = list(client_ids)
+            ck_pub.metadata["session_id"] = f"wp5_ck_{sc_name}"
+            ck_pub.metadata["release_scope"] = f"wp5_ck_scope_{sc_name}"
+            ck_gate = build_decryption_gate(
+                ck_sec,
+                ck_pub,
+                ShamirConfig(enabled=True, num_custodians=5, threshold=3, min_contributors=threshold),
+                auth_keys,
+            )
+            ck_agg = ClassProtoAggregator(
+                num_classes=num_classes,
+                estimate_variance=True,
+                synthetic_samples_per_prototype=0,
+                pack_classes=True,
+            )
+            try:
+                ck_ups = [
+                    ck_agg.client_prepare(c, *per_client[c], ckks, ck_pub, auth_keys[c], rng)
+                    for c in surviving
+                ]
+                ck_enc = ck_agg.server_aggregate(ck_ups, ckks, ck_pub, rng)
+                ck_dec = ckks.decrypt_batch_with_gate(
+                    ck_enc.encrypted_vectors,
+                    pub_ctx=ck_pub,
+                    gate=ck_gate,
+                    manifest=ck_enc.manifest,
+                    verify_aggregate_fn=ck_enc.verify_aggregate_fn,
+                )
+                ck_ds = ck_agg.post_decrypt(ck_dec, ck_enc, rng)
+                ck_comp_sec = time.perf_counter() - t_ck
+                ck_ok = True
+                ck_err = max(
+                    float(np.linalg.norm(ck_ds.activations[i] - true_means[int(ck_ds.hard_labels[i])]))
+                    for i in range(len(ck_ds.activations))
+                )
+                ck_bidir_bytes = int(sum(u.total_bytes for u in ck_ups))
+                ck_net_em = run_loopback_throttled_transfer(
+                    total_bytes=max(int(ck_bidir_bytes * emulation_scale), 4096),
+                    bandwidth_mbps=bw,
+                    rtt_ms=rtt,
+                    num_rounds=1,
+                )
+            except PolicyViolationError:
+                pass
+
+        # 3. Ampere FP32 reference (50,000 samples * (surviving/num_clients) * 1024 * 4 bytes)
+        amp_bytes = int(50000 * (len(surviving) / float(num_clients)) * int(np.prod(act_shape)) * 4)
+        amp_net_em = run_loopback_throttled_transfer(
+            total_bytes=max(int(amp_bytes * emulation_scale * 0.2), 4096),
+            bandwidth_mbps=bw,
+            rtt_ms=rtt,
+            num_rounds=1,
+        )
+
+        results.append(
+            {
+                "scenario": sc_name,
+                "bandwidth_mbps": bw,
+                "rtt_ms": rtt,
+                "dropout_rate": drop_rate,
+                "surviving_clients": len(surviving),
+                "emulation_scale": float(emulation_scale),
+                "secagg_with_recovery": {
+                    "completed": sa_ok,
+                    "interactive_rounds": 4,
+                    "max_l2_error": sa_err,
+                    "compute_sec": sa_comp_sec,
+                    "total_bidirectional_mib": float(sa_bidir_bytes / MIB),
+                    "analytical_full_net_sec": float((8.0 * sa_bidir_bytes) / (bw * 1e6) + 4.0 * (rtt / 1000.0)),
+                    "emulated_scaled_net": sa_net_em,
+                },
+                "packed_ckks": {
+                    "available": ckks_avail,
+                    "completed": ck_ok,
+                    "interactive_rounds": 1,
+                    "max_mean_l2_error": ck_err,
+                    "compute_sec": ck_comp_sec,
+                    "total_upload_mib": float(ck_bidir_bytes / MIB),
+                    "analytical_full_net_sec": float((8.0 * ck_bidir_bytes) / (bw * 1e6) + 1.0 * (rtt / 1000.0)),
+                    "emulated_scaled_net": ck_net_em,
+                },
+                "ampere_fp32": {
+                    "interactive_rounds": 1,
+                    "total_upload_mib": float(amp_bytes / MIB),
+                    "analytical_full_net_sec": float((8.0 * amp_bytes) / (bw * 1e6) + 1.0 * (rtt / 1000.0)),
+                    "emulated_scaled_net": amp_net_em,
+                },
+            }
+        )
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Compute bandwidth-constrained latency model, operating region, and optional emulation."
@@ -279,7 +488,11 @@ def main() -> None:
     region_rows = compute_operating_region()
 
     emulation_rows: list[dict[str, Any]] = []
+    wp5_scenarios: list[dict[str, Any]] = []
     if args.run_emulation:
+        wp5_scenarios = run_wp5_five_scenario_emulation(
+            emulation_scale=args.emulation_scale,
+        )
         for name in ("ampere_full", "ppav_ckks_packed", "ppav_secagg_4round"):
             p = profiles[name]
             scaled_bytes = max(int(p["payload_bytes"] * args.emulation_scale), 4096)
@@ -301,6 +514,7 @@ def main() -> None:
                 "latency_grid": latency_rows,
                 "operating_region": region_rows,
                 "loopback_emulation": emulation_rows,
+                "wp5_five_scenario_emulation": wp5_scenarios,
             },
             fh,
             indent=2,
@@ -333,6 +547,49 @@ def main() -> None:
                 f"  [Emulation] {em['method']:18s} B={em['bandwidth_mbps']:4.0f}Mbps | "
                 f"analytical={em['analytical_network_sec']:.3f}s | "
                 f"measured={em['emulated_network_sec']:.3f}s | rel_err={em['relative_error_pct']:.2f}%"
+            )
+    if wp5_scenarios:
+        wp5_csv = [
+            {
+                "scenario": s["scenario"],
+                "bandwidth_mbps": s["bandwidth_mbps"],
+                "rtt_ms": s["rtt_ms"],
+                "dropout_rate": s["dropout_rate"],
+                "surviving": s["surviving_clients"],
+                "secagg_completed": int(s["secagg_with_recovery"]["completed"]),
+                "secagg_l2_err": f"{s['secagg_with_recovery']['max_l2_error']:.2e}"
+                if s["secagg_with_recovery"]["max_l2_error"] is not None
+                else "FAIL",
+                "secagg_bidir_mib": f"{s['secagg_with_recovery']['total_bidirectional_mib']:.3f}",
+                "secagg_comp_sec": f"{s['secagg_with_recovery']['compute_sec']:.3f}",
+                "secagg_net_sec": f"{s['secagg_with_recovery']['analytical_full_net_sec']:.3f}",
+                "ckks_completed": int(s["packed_ckks"]["completed"]),
+                "ckks_l2_err": f"{s['packed_ckks']['max_mean_l2_error']:.2e}"
+                if s["packed_ckks"]["max_mean_l2_error"] is not None
+                else "N/A",
+                "ckks_upload_mib": f"{s['packed_ckks']['total_upload_mib']:.3f}",
+                "ckks_comp_sec": f"{s['packed_ckks']['compute_sec']:.3f}",
+                "ckks_net_sec": f"{s['packed_ckks']['analytical_full_net_sec']:.3f}",
+                "ampere_upload_mib": f"{s['ampere_fp32']['total_upload_mib']:.2f}",
+                "ampere_net_sec": f"{s['ampere_fp32']['analytical_full_net_sec']:.2f}",
+            }
+            for s in wp5_scenarios
+        ]
+        with (out_dir / "wp5_network_emulation.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(wp5_csv[0].keys()))
+            w.writeheader()
+            w.writerows(wp5_csv)
+        print("-" * 78)
+        print("WP5-B: 5-SCENARIO NETWORK EMULATION (SECAGG+RECOVERY vs. PACKED CKKS vs. AMPERE)")
+        for s in wp5_scenarios:
+            sa = s["secagg_with_recovery"]
+            ck = s["packed_ckks"]
+            amp = s["ampere_fp32"]
+            print(
+                f"  {s['scenario']:12s} ({s['bandwidth_mbps']:5.1f}Mbps, {s['rtt_ms']:3.0f}ms, drop={int(s['dropout_rate']*100):2d}%) | "
+                f"SecAgg+Rec: ok={sa['completed']} bidir={sa['total_bidirectional_mib']:.3f}MiB net={sa['analytical_full_net_sec']:.2f}s | "
+                f"CKKS: ok={ck['completed']} up={ck['total_upload_mib']:.2f}MiB net={ck['analytical_full_net_sec']:.2f}s | "
+                f"Ampere: net={amp['analytical_full_net_sec']:.1f}s"
             )
     print(f"Saved systems analysis to {out_dir / 'systems_latency_model.json'}")
 
