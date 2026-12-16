@@ -647,6 +647,20 @@ def _generate_paired_comparisons(
         ("WP2_cifar100_aux_kd_linear", "T03b_cifar100_stat_linear_calib", "CIFAR-100 Aux-KD Linear vs LinearCalib"),
         ("T13_mobilenetv2_ppav_ckks_packed", "T12_mobilenetv2_ampere_plain", "MobileNetV2 CIFAR-10 PPAV vs Ampere"),
         ("T13c_mobilenetv2_cifar100_ppav_linear", "T12_mobilenetv2_cifar100_ampere_plain", "MobileNetV2 CIFAR-100 PPAV-Linear vs Ampere"),
+        # 4-Dataset Main Benchmark Paired Comparisons (CIFAR-100, GTSRB, EuroSAT)
+        ("WP3_cifar100_secagg_linear", "M4_cifar100_ampere_secagg_matched", "CIFAR-100 SecAgg-Linear vs Ampere-SecAgg-Budget"),
+        ("M4_cifar100_ppav_ckks_verified", "M4_cifar100_ampere_ckks_matched", "CIFAR-100 CKKS-Verified vs Ampere-CKKS-Budget"),
+        ("WP1_cifar100_fusion_confidence", "M4_cifar100_ppav_ckks_verified", "CIFAR-100 PPAV-Enhanced vs CKKS-Verified"),
+        ("M4_gtsrb_ppav_secagg", "M4_gtsrb_ampere_secagg_matched", "GTSRB PPAV-SecAgg vs Ampere-SecAgg-Budget (860)"),
+        ("M4_gtsrb_ppav_secagg_linear", "M4_gtsrb_ampere_secagg_matched", "GTSRB SecAgg-Linear vs Ampere-SecAgg-Budget (860)"),
+        ("M4_gtsrb_ppav_ckks_verified", "M4_gtsrb_ampere_ckks_matched", "GTSRB CKKS-Verified vs Ampere-CKKS-Budget (8,899)"),
+        ("M4_gtsrb_ppav_ckks_verified", "M4_gtsrb_ampere_workload_matched", "GTSRB CKKS-Verified vs Ampere-Workload-Matched (1,333)"),
+        ("M4_gtsrb_ppav_enhanced_fusion", "M4_gtsrb_ppav_ckks_verified", "GTSRB PPAV-Enhanced vs CKKS-Verified"),
+        ("M4_eurosat_ppav_secagg", "M4_eurosat_ampere_secagg_matched", "EuroSAT PPAV-SecAgg vs Ampere-SecAgg-Budget (200)"),
+        ("M4_eurosat_ppav_secagg_linear", "M4_eurosat_ampere_secagg_matched", "EuroSAT SecAgg-Linear vs Ampere-SecAgg-Budget (200)"),
+        ("M4_eurosat_ppav_ckks_verified", "M4_eurosat_ampere_ckks_matched", "EuroSAT CKKS-Verified vs Ampere-CKKS-Budget (2,427)"),
+        ("M4_eurosat_ppav_ckks_verified", "M4_eurosat_ampere_workload_matched", "EuroSAT CKKS-Verified vs Ampere-Workload-Matched (510)"),
+        ("M4_eurosat_ppav_enhanced_fusion", "M4_eurosat_ppav_ckks_verified", "EuroSAT PPAV-Enhanced vs CKKS-Verified"),
     ]
     # Exact two-sided 95% t critical values for df = 1..15
     t_crit_95 = {

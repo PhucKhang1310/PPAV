@@ -11,7 +11,7 @@ import yaml
 
 @dataclass
 class DatasetConfig:
-    name: str = "cifar10"  # "cifar10" | "cifar100"
+    name: str = "cifar10"  # "cifar10" | "cifar100" | "gtsrb" | "eurosat"
     data_dir: str = "./data"
     num_classes: int = 10
     partition: str = "dirichlet"  # "iid" | "dirichlet"
@@ -123,7 +123,7 @@ class ExperimentConfig:
     def validate(self) -> None:
         if self.training_mode not in {"ampere", "fedavg"}:
             raise ValueError(f"Unsupported training_mode: {self.training_mode}")
-        if self.dataset.name.lower() not in {"cifar10", "cifar100"}:
+        if self.dataset.name.lower() not in {"cifar10", "cifar100", "gtsrb", "eurosat"}:
             raise ValueError(f"Unsupported dataset.name: {self.dataset.name}")
         if self.dataset.partition not in {"iid", "dirichlet"}:
             raise ValueError(f"Unsupported partition: {self.dataset.partition}")
@@ -276,15 +276,17 @@ def load_config(
 
     dataset_dict = dict(merged.get("dataset", {}))
     ds_name = str(dataset_dict.get("name", "cifar10")).lower()
-    if ds_name == "cifar100" and "num_classes" not in dataset_dict:
-        dataset_dict["num_classes"] = 100
-    elif ds_name == "cifar100" and dataset_dict.get("num_classes") == 10:
-        # Handle overriding dataset.name=cifar100 on top of base.yaml (which sets num_classes=10)
-        explicit_num_classes = any(
-            ov.split("=", 1)[0].strip() == "dataset.num_classes" for ov in (overrides or [])
-        )
-        if not explicit_num_classes:
-            dataset_dict["num_classes"] = 100
+    default_classes_map = {"cifar10": 10, "cifar100": 100, "gtsrb": 43, "eurosat": 10}
+    expected_num_classes = default_classes_map.get(ds_name, 10)
+    explicit_num_classes = any(
+        ov.split("=", 1)[0].strip() == "dataset.num_classes" for ov in (overrides or [])
+    )
+    if "num_classes" not in dataset_dict:
+        dataset_dict["num_classes"] = expected_num_classes
+    elif not explicit_num_classes and dataset_dict.get("num_classes") != expected_num_classes:
+        # Handle overriding dataset.name=<other> on top of base.yaml (which sets num_classes=10)
+        if ds_name in default_classes_map and dataset_dict.get("num_classes") == 10:
+            dataset_dict["num_classes"] = expected_num_classes
 
     cfg = ExperimentConfig(
         seed=merged.get("seed", 42),

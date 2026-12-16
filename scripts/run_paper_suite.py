@@ -1429,6 +1429,295 @@ def build_experiment_plan(
                 )
             )
 
+    # ------------------------------------------------------------------
+    # 4-Dataset x 5-Seed Main Benchmark Suite (CIFAR-10, CIFAR-100, GTSRB, EuroSAT)
+    # Reuses existing CIFAR-10/CIFAR-100 tags so seeds 42-44 skip automatically!
+    # ------------------------------------------------------------------
+    if "main_4ds_5seed" in suites:
+        ds_specs = [
+            {
+                "name": "cifar10",
+                "num_classes": 10,
+                "rounds": 10,
+                "synth": 50,
+                "work_budget": 510,
+                "secagg_budget": 200,
+                "ckks_budget": 2427,
+                "enhanced_clf": "deep_tail",
+                "tags": {
+                    "fedavg": "B02_fedavg_full_resnet18",
+                    "ampere_full": "B03_ampere_plain_concat",
+                    "ampere_work": "T01_ampere_balanced_510",
+                    "ampere_secagg": "T02b_ampere_comm_matched_secagg",
+                    "ampere_ckks": "T02_ampere_comm_matched_ckks",
+                    "plain_proto": "B04_plain_class_proto",
+                    "ppav_secagg": "R4_cifar10_secagg_class_proto",
+                    "ppav_secagg_lin": "WP3_cifar10_secagg_linear",
+                    "ppav_ckks_ver": "T06_ablation_packed_verify_on",
+                    "ppav_enhanced": "WP1_cifar10_fusion_confidence",
+                },
+            },
+            {
+                "name": "cifar100",
+                "num_classes": 100,
+                "rounds": cifar100_rounds,
+                "synth": 20,
+                "work_budget": 2100,
+                "secagg_budget": 2000,
+                "ckks_budget": 20225,
+                "enhanced_clf": "linear_calib",
+                "tags": {
+                    "fedavg": "D1_cifar100_fedavg",
+                    "ampere_full": "D1_cifar100_ampere_plain",
+                    "ampere_work": "M4_cifar100_ampere_workload_matched",
+                    "ampere_secagg": "M4_cifar100_ampere_secagg_matched",
+                    "ampere_ckks": "M4_cifar100_ampere_ckks_matched",
+                    "plain_proto": "D1_cifar100_plain_proto",
+                    "ppav_secagg": "R4_cifar100_secagg_class_proto",
+                    "ppav_secagg_lin": "WP3_cifar100_secagg_linear",
+                    "ppav_ckks_ver": "M4_cifar100_ppav_ckks_verified",
+                    "ppav_enhanced": "WP1_cifar100_fusion_confidence",
+                },
+            },
+            {
+                "name": "gtsrb",
+                "num_classes": 43,
+                "rounds": 10,
+                "synth": 30,
+                "work_budget": 1333,
+                "secagg_budget": 860,
+                "ckks_budget": 8899,
+                "enhanced_clf": "linear_calib",
+                "tags": {
+                    "fedavg": "M4_gtsrb_fedavg",
+                    "ampere_full": "M4_gtsrb_ampere_full",
+                    "ampere_work": "M4_gtsrb_ampere_workload_matched",
+                    "ampere_secagg": "M4_gtsrb_ampere_secagg_matched",
+                    "ampere_ckks": "M4_gtsrb_ampere_ckks_matched",
+                    "plain_proto": "M4_gtsrb_plain_proto",
+                    "ppav_secagg": "M4_gtsrb_ppav_secagg",
+                    "ppav_secagg_lin": "M4_gtsrb_ppav_secagg_linear",
+                    "ppav_ckks_ver": "M4_gtsrb_ppav_ckks_verified",
+                    "ppav_enhanced": "M4_gtsrb_ppav_enhanced_fusion",
+                },
+            },
+            {
+                "name": "eurosat",
+                "num_classes": 10,
+                "rounds": 10,
+                "synth": 50,
+                "work_budget": 510,
+                "secagg_budget": 200,
+                "ckks_budget": 2427,
+                "enhanced_clf": "deep_tail",
+                "tags": {
+                    "fedavg": "M4_eurosat_fedavg",
+                    "ampere_full": "M4_eurosat_ampere_full",
+                    "ampere_work": "M4_eurosat_ampere_workload_matched",
+                    "ampere_secagg": "M4_eurosat_ampere_secagg_matched",
+                    "ampere_ckks": "M4_eurosat_ampere_ckks_matched",
+                    "plain_proto": "M4_eurosat_plain_proto",
+                    "ppav_secagg": "M4_eurosat_ppav_secagg",
+                    "ppav_secagg_lin": "M4_eurosat_ppav_secagg_linear",
+                    "ppav_ckks_ver": "M4_eurosat_ppav_ckks_verified",
+                    "ppav_enhanced": "M4_eurosat_ppav_enhanced_fusion",
+                },
+            },
+        ]
+
+        for ds in ds_specs:
+            ds_name = str(ds["name"])
+            ds_base = [
+                f"dataset.name={ds_name}",
+                f"dataset.num_classes={ds['num_classes']}",
+                f"ampere.client_rounds={ds['rounds']}",
+            ]
+            tags = ds["tags"]
+            for seed in seeds:
+                ck = f"{ds_name}_dir0.5_n5_cut3_bn16_r{ds['rounds']}_s{seed}"
+                # Run PPAV-CKKS-Verified first so it creates/reuses the canonical Phase 1 checkpoint
+                # (Auxiliary classifier metrics are automatically recorded from this shared ckpt!)
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ppav_ckks_ver"],
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=ds_base
+                        + [
+                            "aggregation.pack_classes=true",
+                            f"aggregation.synthetic_samples_per_prototype={ds['synth']}",
+                            "shamir.verify_aggregate=true",
+                            "ampere.suppressed_class_fallback=aux_probs",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ppav_enhanced"],
+                        seed=seed,
+                        crypto_cfg="ckks",
+                        agg_cfg="class_proto",
+                        overrides=ds_base
+                        + [
+                            "aggregation.pack_classes=true",
+                            f"aggregation.synthetic_samples_per_prototype={ds['synth']}",
+                            "shamir.verify_aggregate=true",
+                            f"ampere.server_classifier_mode={ds['enhanced_clf']}",
+                            "ampere.prediction_fusion_mode=confidence",
+                            "ampere.suppressed_class_fallback=aux_probs",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ppav_secagg"],
+                        seed=seed,
+                        crypto_cfg="secagg",
+                        agg_cfg="class_proto",
+                        overrides=ds_base
+                        + [f"aggregation.synthetic_samples_per_prototype={ds['synth']}"],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ppav_secagg_lin"],
+                        seed=seed,
+                        crypto_cfg="secagg",
+                        agg_cfg="class_proto",
+                        overrides=ds_base
+                        + [
+                            f"aggregation.synthetic_samples_per_prototype={ds['synth']}",
+                            "ampere.server_classifier_mode=linear_calib",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["plain_proto"],
+                        seed=seed,
+                        crypto_cfg="none",
+                        agg_cfg="class_proto",
+                        overrides=ds_base
+                        + [f"aggregation.synthetic_samples_per_prototype={ds['synth']}"],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ampere_full"],
+                        seed=seed,
+                        crypto_cfg="none",
+                        agg_cfg="concat",
+                        overrides=ds_base + ["aggregation.max_activations_per_client=null"],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ampere_work"],
+                        seed=seed,
+                        crypto_cfg="none",
+                        agg_cfg="concat",
+                        overrides=ds_base
+                        + [
+                            "aggregation.concat_sampling=class_balanced",
+                            f"aggregation.concat_total_budget={ds['work_budget']}",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ampere_secagg"],
+                        seed=seed,
+                        crypto_cfg="none",
+                        agg_cfg="concat",
+                        overrides=ds_base
+                        + [
+                            "aggregation.concat_sampling=class_balanced",
+                            f"aggregation.concat_total_budget={ds['secagg_budget']}",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["ampere_ckks"],
+                        seed=seed,
+                        crypto_cfg="none",
+                        agg_cfg="concat",
+                        overrides=ds_base
+                        + [
+                            "aggregation.concat_sampling=class_balanced",
+                            f"aggregation.concat_total_budget={ds['ckks_budget']}",
+                        ],
+                        ckpt_key=ck,
+                    )
+                )
+                plan.append(
+                    RunSpec(
+                        suite="main_4ds_5seed",
+                        tag=tags["fedavg"],
+                        seed=seed,
+                        crypto_cfg=None,
+                        agg_cfg=None,
+                        overrides=ds_base + ["training_mode=fedavg"],
+                        ckpt_key=None,
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # Statistical Classifiers Across New Datasets (GTSRB & EuroSAT, 5 seeds)
+    # ------------------------------------------------------------------
+    if "main_4ds_stat_clf" in suites:
+        new_ds_list = [
+            ("gtsrb", 43, 10, 30),
+            ("eurosat", 10, 10, 50),
+        ]
+        stat_modes = [
+            ("gaussian_nb", "gaussian_nb"),
+            ("lda", "lda"),
+            ("linear", "linear_calib"),
+            ("mlp", "mlp_calib"),
+            ("aux_kd_linear", "aux_kd_linear"),
+        ]
+        for ds_name, n_cls, rounds, synth in new_ds_list:
+            ds_base = [
+                f"dataset.name={ds_name}",
+                f"dataset.num_classes={n_cls}",
+                f"ampere.client_rounds={rounds}",
+                "aggregation.pack_classes=true",
+                f"aggregation.synthetic_samples_per_prototype={synth}",
+            ]
+            for seed in seeds:
+                ck = f"{ds_name}_dir0.5_n5_cut3_bn16_r{rounds}_s{seed}"
+                for short_m, clf_mode in stat_modes:
+                    plan.append(
+                        RunSpec(
+                            suite="main_4ds_stat_clf",
+                            tag=f"M4_{ds_name}_stat_{short_m}",
+                            seed=seed,
+                            crypto_cfg="ckks",
+                            agg_cfg="class_proto",
+                            overrides=ds_base + [f"ampere.server_classifier_mode={clf_mode}"],
+                            ckpt_key=ck,
+                        )
+                    )
+
     return plan
 
 
@@ -1468,6 +1757,9 @@ def main() -> None:
             "wp2_classifiers",
             "wp3_deployments",
             "wp6_multiseed",
+            "main_4ds_5seed",
+            "main_4ds_stat_clf",
+            "privacy_eurosat",
         ],
         help="Experiment suites to run (t3_mobilenet is optional and separate from core tiers).",
     )
@@ -1620,24 +1912,27 @@ def main() -> None:
                 raise
 
     # ------------------------------------------------------------------
-    # Priority 4 / R6 / F1 / T04-T05 / T11: Privacy & Feature Inversion Evaluation
+    # Priority 4 / R6 / F1 / T04-T05 / T11 / EuroSAT: Privacy & Feature Inversion
     # ------------------------------------------------------------------
-    privacy_modes: list[tuple[str, list[int], int, str]] = []
+    privacy_modes: list[tuple[str, str, int, list[int], int, str]] = []
     if "p4" in args.suites:
-        privacy_modes.append(("single", [args.seeds[0]], args.privacy_refine_steps, "diagonal"))
+        privacy_modes.append(("single", "cifar10", 10, [args.seeds[0]], args.privacy_refine_steps, "diagonal"))
     if "r6_privacy_multi" in args.suites:
-        privacy_modes.append(("multi", list(args.seeds), args.privacy_refine_steps, "diagonal"))
+        privacy_modes.append(("multi", "cifar10", 10, list(args.seeds), args.privacy_refine_steps, "diagonal"))
     if "f1_privacy_whitebox" in args.suites:
         wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("whitebox", list(args.seeds), wb_steps, "diagonal"))
+        privacy_modes.append(("whitebox", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
     if "t1_privacy_complete" in args.suites:
         wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("complete_diag", list(args.seeds), wb_steps, "diagonal"))
+        privacy_modes.append(("complete_diag", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
     if "t2_privacy_cov" in args.suites:
         wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("complete_cov", list(args.seeds), wb_steps, "channel_shared"))
+        privacy_modes.append(("complete_cov", "cifar10", 10, list(args.seeds), wb_steps, "channel_shared"))
+    if "privacy_eurosat" in args.suites:
+        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+        privacy_modes.append(("eurosat_diag", "eurosat", 10, list(args.seeds), wb_steps, "diagonal"))
 
-    for mode_name, priv_seeds, refine_steps, cov_mode in privacy_modes:
+    for mode_name, priv_ds, priv_ncls, priv_seeds, refine_steps, cov_mode in privacy_modes:
         per_seed_reports: list[dict[str, Any]] = []
         for priv_seed in priv_seeds:
             if mode_name == "single":
@@ -1652,14 +1947,17 @@ def main() -> None:
             elif mode_name == "complete_cov":
                 priv_json = out_dir / f"privacy_eval_complete_cov_s{priv_seed}.json"
                 priv_fig = out_dir / f"privacy_reconstructions_complete_cov_s{priv_seed}.png"
+            elif mode_name == "eurosat_diag":
+                priv_json = out_dir / f"privacy_eval_eurosat_s{priv_seed}.json"
+                priv_fig = out_dir / f"privacy_reconstructions_eurosat_s{priv_seed}.png"
             else:
                 priv_json = out_dir / f"privacy_eval_s{priv_seed}.json"
                 priv_fig = out_dir / f"privacy_reconstructions_s{priv_seed}.png"
 
-            p1_ckpt = _ckpt_path(out_dir, f"cifar10_dir0.5_n5_cut3_bn16_r10_s{priv_seed}")
+            p1_ckpt = _ckpt_path(out_dir, f"{priv_ds}_dir0.5_n5_cut3_bn16_r10_s{priv_seed}")
             if args.dry_run:
                 print(
-                    f"[P4-{mode_name}] Would run privacy evaluation (seed={priv_seed}, "
+                    f"[P4-{mode_name}] Would run privacy evaluation (ds={priv_ds}, seed={priv_seed}, "
                     f"cov={cov_mode}, refine_steps={refine_steps}) using {p1_ckpt} -> {priv_json}"
                 )
                 continue
@@ -1670,14 +1968,22 @@ def main() -> None:
                 continue
             if not p1_ckpt.exists():
                 raise FileNotFoundError(
-                    f"Privacy suite requires Phase 1 checkpoint {p1_ckpt}. Run suite p1 first."
+                    f"Privacy suite requires Phase 1 checkpoint {p1_ckpt}. Run main suite first."
                 )
             cfg_paths = [
                 *(Path(p) for p in args.base_configs),
                 Path("configs/crypto/ckks.yaml"),
                 Path("configs/aggregation/class_proto.yaml"),
             ]
-            cfg = load_config(cfg_paths, overrides=[f"seed={priv_seed}", *args.override])
+            cfg = load_config(
+                cfg_paths,
+                overrides=[
+                    f"seed={priv_seed}",
+                    f"dataset.name={priv_ds}",
+                    f"dataset.num_classes={priv_ncls}",
+                    *args.override,
+                ],
+            )
             set_global_seed(cfg.seed)
             device = resolve_device(cfg.device)
             bundle = load_dataset_splits(cfg.dataset, seed=cfg.seed)
@@ -1701,7 +2007,7 @@ def main() -> None:
             per_seed_reports.append(report)
             print(f"[P4-{mode_name}] Saved privacy evaluation report to {priv_json}")
 
-        if mode_name in {"multi", "whitebox", "complete_diag", "complete_cov"} and not args.dry_run and per_seed_reports:
+        if mode_name in {"multi", "whitebox", "complete_diag", "complete_cov", "eurosat_diag"} and not args.dry_run and per_seed_reports:
             import numpy as _np
 
             agg_regimes: dict[str, Any] = {}
@@ -1737,6 +2043,7 @@ def main() -> None:
                 "whitebox": "privacy_eval_whitebox_multiseed.json",
                 "complete_diag": "privacy_eval_complete_diag_multiseed.json",
                 "complete_cov": "privacy_eval_complete_cov_multiseed.json",
+                "eurosat_diag": "privacy_eval_eurosat_multiseed.json",
                 "multi": "privacy_eval_multiseed.json",
             }
             multi_path = out_dir / multi_name_map[mode_name]
@@ -1744,6 +2051,7 @@ def main() -> None:
                 json.dump(
                     {
                         "mode": mode_name,
+                        "dataset": priv_ds,
                         "covariance_mode": cov_mode,
                         "covariance_shrinkage": args.cov_shrinkage,
                         "whitebox_refine_steps": refine_steps,
