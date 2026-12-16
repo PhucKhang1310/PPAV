@@ -86,6 +86,31 @@ def _discover_completed(output_dir: Path) -> set[tuple[str, int]]:
     return done
 
 
+def _discover_completed_fingerprints(output_dir: Path) -> dict[tuple[str, int], set[str]]:
+    """Map (tag, seed) -> set of completed scientific config fingerprints for strict resume."""
+    import yaml
+    from ppav.metrics.run_index import compute_scientific_fingerprint
+
+    fps: dict[tuple[str, int], set[str]] = {}
+    if not output_dir.exists():
+        return fps
+    for metrics_file in output_dir.glob("*/metrics.json"):
+        cfg_file = metrics_file.parent / "config.yaml"
+        if not cfg_file.exists():
+            continue
+        try:
+            data = json.loads(metrics_file.read_text(encoding="utf-8"))
+            cfg_dict = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+            tag = str(data.get("experiment_tag", ""))
+            seed = int(data.get("seed", -1))
+            if tag and seed >= 0 and isinstance(cfg_dict, dict):
+                fp = compute_scientific_fingerprint(cfg_dict, eval_protocol="suite")
+                fps.setdefault((tag, seed), set()).add(fp)
+        except (OSError, ValueError, TypeError):
+            continue
+    return fps
+
+
 def build_experiment_plan(
     suites: list[str],
     seeds: list[int],

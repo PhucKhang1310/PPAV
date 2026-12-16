@@ -14,7 +14,10 @@ if _SRC_DIR not in sys.path:
 
 from ppav.config import load_config  # noqa: E402
 from ppav.data.datasets import load_dataset_splits  # noqa: E402
-from ppav.privacy.inversion import evaluate_privacy_regimes  # noqa: E402
+from ppav.privacy.inversion import (  # noqa: E402
+    evaluate_contributor_privacy_audit,
+    evaluate_privacy_regimes,
+)
 from ppav.sfl.orchestrator import resolve_device, set_global_seed  # noqa: E402
 
 
@@ -81,6 +84,12 @@ def main() -> None:
         help="Optimization steps for complete-statistics white-box distribution matching (default: 60).",
     )
     parser.add_argument(
+        "--protocol",
+        choices=["legacy_test", "contributor_dual"],
+        default="legacy_test",
+        help="Privacy evaluation protocol: legacy_test (generalization check) or contributor_dual (primary member + permissive/strict).",
+    )
+    parser.add_argument(
         "-o",
         "--override",
         action="append",
@@ -94,19 +103,34 @@ def main() -> None:
     device = resolve_device(cfg.device)
     bundle = load_dataset_splits(cfg.dataset, seed=cfg.seed)
 
-    report = evaluate_privacy_regimes(
-        cfg=cfg,
-        checkpoint_path=args.checkpoint,
-        bundle=bundle,
-        device=device,
-        num_targets_per_class=args.targets_per_class,
-        decoder_epochs=args.decoder_epochs,
-        whitebox_refine_steps=args.whitebox_refine_steps,
-        save_visual_path=args.output_figure,
-        covariance_mode=args.covariance_mode,
-        covariance_shrinkage=args.covariance_shrinkage,
-        distmatch_steps=args.distmatch_steps,
-    )
+    if args.protocol == "contributor_dual":
+        report = evaluate_contributor_privacy_audit(
+            cfg=cfg,
+            checkpoint_path=args.checkpoint,
+            bundle=bundle,
+            device=device,
+            num_targets_per_class=args.targets_per_class,
+            decoder_epochs=args.decoder_epochs,
+            whitebox_refine_steps=args.whitebox_refine_steps if args.whitebox_refine_steps > 0 else 50,
+            covariance_mode=args.covariance_mode,
+            covariance_shrinkage=args.covariance_shrinkage,
+            distmatch_steps=args.distmatch_steps,
+            crypto_scheme=cfg.crypto.scheme,
+        )
+    else:
+        report = evaluate_privacy_regimes(
+            cfg=cfg,
+            checkpoint_path=args.checkpoint,
+            bundle=bundle,
+            device=device,
+            num_targets_per_class=args.targets_per_class,
+            decoder_epochs=args.decoder_epochs,
+            whitebox_refine_steps=args.whitebox_refine_steps,
+            save_visual_path=args.output_figure,
+            covariance_mode=args.covariance_mode,
+            covariance_shrinkage=args.covariance_shrinkage,
+            distmatch_steps=args.distmatch_steps,
+        )
 
     out_json = Path(args.output_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -116,24 +140,39 @@ def main() -> None:
     print("\n" + "=" * 72)
     print("PRIVACY & FEATURE INVERSION SUMMARY")
     print("=" * 72)
-    for name, stats in report["regimes"].items():
-        psnr = stats["psnr_db"]
-        ssim = stats["ssim"]
+    if args.protocol == "contributor_dual":
+        for pol_name, pol_res in report["policies"].items():
+            cov = pol_res["coverage"]
+            print(
+                f"  Policy={pol_name} | eligible={len(cov['eligible_classes'])}/{cfg.dataset.num_classes} "
+                f"| suppressed={len(cov['suppressed_classes'])} | targets={cov['eligible_target_count']}"
+            )
+            for name, stats in pol_res.get("regimes_eligible_matched", {}).items():
+                psnr = stats["psnr_db"]
+                ssim = stats["ssim"]
+                print(
+                    f"    {name:<42} | PSNR={psnr['mean']:6.2f} ± {psnr['std']:4.2f} dB "
+                    f"| SSIM={ssim['mean']:.4f}"
+                )
+    else:
+        for name, stats in report["regimes"].items():
+            psnr = stats["psnr_db"]
+            ssim = stats["ssim"]
+            print(
+                f"  {name:<34} | PSNR={psnr['mean']:6.2f} ± {psnr['std']:4.2f} dB "
+                f"| SSIM={ssim['mean']:.4f} ± {ssim['std']:.4f}"
+            )
+        print("-" * 72)
         print(
-            f"  {name:<34} | PSNR={psnr['mean']:6.2f} ± {psnr['std']:4.2f} dB "
-            f"| SSIM={ssim['mean']:.4f} ± {ssim['std']:.4f}"
+            f"  PSNR drop (Ampere -> PPAV): {report['psnr_drop_ampere_to_ppav_db']:+.2f} dB | "
+            f"SSIM drop: {report['ssim_drop_ampere_to_ppav']:+.4f}"
         )
-    print("-" * 72)
-    print(
-        f"  PSNR drop (Ampere -> PPAV): {report['psnr_drop_ampere_to_ppav_db']:+.2f} dB | "
-        f"SSIM drop: {report['ssim_drop_ampere_to_ppav']:+.4f}"
-    )
-    audit = report["P04_singleton_audit"]
-    print(
-        f"  P04 Singleton Audit: global_Kmin_rejected={audit['global_gate_rejected_single_client']} | "
-        f"unrestricted_L2_err={audit['unrestricted_singleton_l2_error']:.2e} | "
-        f"strict_suppressed={audit['strict_singleton_suppressed']}"
-    )
+        audit = report["P04_singleton_audit"]
+        print(
+            f"  P04 Singleton Audit: global_Kmin_rejected={audit['global_gate_rejected_single_client']} | "
+            f"unrestricted_L2_err={audit['unrestricted_singleton_l2_error']:.2e} | "
+            f"strict_suppressed={audit['strict_singleton_suppressed']}"
+        )
     print(f"Saved privacy report to {out_json}")
 
 

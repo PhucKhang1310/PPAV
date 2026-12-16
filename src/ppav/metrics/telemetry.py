@@ -116,6 +116,16 @@ class ExperimentTelemetry:
     suppressed_classes: list[int] = field(default_factory=list)
     aggregation_stats: dict[str, Any] = field(default_factory=dict)
 
+    # V2 provenance, workload accounting, and same-model dual policy evaluation
+    phase1_split_digest: str = ""
+    phase1_checkpoint_sha256: str = ""
+    phase3_model_digest: str = ""
+    server_training_examples: int = 0
+    server_batches_per_epoch: int = 0
+    server_optimizer_steps: int = 0
+    policy_blocked_all_classes: bool = False
+    dual_fallback_eval: dict[str, Any] = field(default_factory=dict)
+
     def finalize_comm_metrics(self) -> None:
         self.phase1_model_comm_mib = self.phase1_model_comm_bytes / MIB
         self.total_plaintext_mib = self.total_plaintext_bytes / MIB
@@ -187,8 +197,10 @@ def save_run_artifacts(
     output_dir: str | Path,
     cfg: ExperimentConfig,
     telemetry: ExperimentTelemetry,
+    *,
+    skip_summary_csv: bool = False,
 ) -> Path:
-    """Persist config, detailed metrics JSON, and append a row to summary.csv."""
+    """Persist config, detailed metrics JSON, and optionally append a row to summary.csv."""
     root = Path(output_dir)
     run_dir = root / telemetry.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -269,6 +281,7 @@ def save_run_artifacts(
         "e2e_sec": f"{telemetry.reconstructed_e2e_sec:.2f}",
         "total_sec": f"{telemetry.total_runtime_sec:.2f}",
     }
-    _append_csv_row_safe(summary_csv, row)
+    if not skip_summary_csv:
+        _append_csv_row_safe(summary_csv, row)
 
     return run_dir

@@ -7,6 +7,7 @@ from ppav.config import AggregationConfig
 from .base import ActivationAggregator
 from .class_proto import ClassProtoAggregator
 from .concat import ConcatAggregator
+from .full_stats import CCVRFullAggregator, FedCGSGlobalAggregator
 from .mixup import MixupAggregator
 from .multi_proto import MultiProtoAggregator
 
@@ -53,5 +54,12 @@ def build_aggregator(
             dirichlet_alpha=cfg.mixup_dirichlet_alpha,
             max_sample_reuse=cfg.mixup_max_sample_reuse,
             max_activations_per_client=cfg.max_activations_per_client,
+        )
+    if method == "fedcgs_global":
+        return FedCGSGlobalAggregator(num_classes=num_classes)
+    if method == "ccvr_full":
+        return CCVRFullAggregator(
+            num_classes=num_classes,
+            virtual_samples_per_class=cfg.synthetic_samples_per_prototype,
         )
     raise ValueError(f"Unknown aggregation method: {cfg.method}")

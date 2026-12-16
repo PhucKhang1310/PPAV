@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime
+import hashlib
 from pathlib import Path
 import queue
 import random
@@ -23,9 +24,10 @@ from ppav.aggregation.registry import build_aggregator
 from ppav.config import ExperimentConfig
 from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
 from ppav.data.datasets import DatasetBundle, load_dataset_splits
+from ppav.metrics.run_index import checkpoint_lock, sha256_file
 from ppav.metrics.telemetry import ExperimentTelemetry, save_run_artifacts
 from ppav.models.split_backbone import build_full_model, build_split_model
-from ppav.shamir.custodian import DecryptionGate
+from ppav.shamir.custodian import DecryptionGate, PolicyViolationError
 
 from .aggregator_server import AggregationServer, fedavg_state_dicts
 from .client import UAVClient
@@ -47,6 +49,18 @@ def set_global_seed(seed: int) -> None:
 def state_dict_nbytes(state_dict: dict[str, torch.Tensor]) -> int:
     """Return exact serialized float/parameter byte size of a PyTorch state_dict."""
     return sum(int(t.numel() * t.element_size()) for t in state_dict.values())
+
+
+def state_dict_sha256(state_dict: dict[str, torch.Tensor]) -> str:
+    """Deterministic SHA-256 digest of a model state_dict (keys + shapes + raw bytes)."""
+    h = hashlib.sha256()
+    for key in sorted(state_dict.keys()):
+        t = state_dict[key].detach().cpu().contiguous()
+        h.update(key.encode("utf-8"))
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(str(t.dtype).encode("utf-8"))
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
 
 
 def resolve_devices(device_str: str, use_multi_gpu: bool = True) -> list[torch.device]:
@@ -251,7 +265,12 @@ class AmpereSFLOrchestrator:
             min_observed_class_contributors=min_obs,
         )
 
-    def _run_fedavg(self, bundle: DatasetBundle, save_outputs: bool) -> ExperimentTelemetry:
+    def _run_fedavg(
+        self,
+        bundle: DatasetBundle,
+        save_outputs: bool,
+        skip_summary_csv: bool = False,
+    ) -> ExperimentTelemetry:
         """Run standard FedAvg baseline using the exact unsplit backbone & client partitions."""
         t_start = time.perf_counter()
         full_model = build_full_model(self.cfg.model, num_classes=bundle.num_classes)
@@ -321,12 +340,18 @@ class AmpereSFLOrchestrator:
         )
 
         if save_outputs:
-            out_path = save_run_artifacts(self.cfg.output_dir, self.cfg, telemetry)
+            out_path = save_run_artifacts(
+                self.cfg.output_dir, self.cfg, telemetry, skip_summary_csv=skip_summary_csv
+            )
             print(f"[PPAV-FedAvg] Saved metrics and config to {out_path}")
 
         return telemetry
 
-    def run(self, save_outputs: bool = True) -> ExperimentTelemetry:
+    def run(
+        self,
+        save_outputs: bool = True,
+        skip_summary_csv: bool = False,
+    ) -> ExperimentTelemetry:
         set_global_seed(self.cfg.seed)
         rng = np.random.default_rng(self.cfg.seed)
 
@@ -335,7 +360,9 @@ class AmpereSFLOrchestrator:
         t_start = time.perf_counter()
 
         if self.cfg.training_mode == "fedavg":
-            return self._run_fedavg(bundle, save_outputs=save_outputs)
+            return self._run_fedavg(
+                bundle, save_outputs=save_outputs, skip_summary_csv=skip_summary_csv
+            )
 
         split_model = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
 
@@ -397,6 +424,7 @@ class AmpereSFLOrchestrator:
             activation_dim=split_model.activation_dim,
         )
         telemetry.phase2_keygen_sec = phase2_keygen_sec
+        telemetry.phase1_split_digest = str(bundle.split_digest)
 
         # ------------------------------------------------------------------
         # PHASE 1: Ampere Decoupled Client Local Training + FedAvg Sync
@@ -411,10 +439,17 @@ class AmpereSFLOrchestrator:
 
         if ckpt_load_path is not None and ckpt_load_path.exists():
             print(f"[PPAV] Loading Phase 1 checkpoint from {ckpt_load_path}", flush=True)
+            telemetry.phase1_checkpoint_sha256 = sha256_file(ckpt_load_path)
             ckpt = torch.load(ckpt_load_path, map_location="cpu", weights_only=False)
             saved_sig = dict(ckpt.get("signature", {}))
             # Backward compatibility with Phase 1 checkpoints saved before aux_pool_size existed
             saved_sig.setdefault("aux_pool_size", 1)
+            # Optional split_digest check when present on both checkpoint and bundle
+            if "split_digest" in saved_sig and bundle.split_digest and saved_sig["split_digest"] != bundle.split_digest:
+                raise ValueError(
+                    f"Phase 1 checkpoint split_digest mismatch at {ckpt_load_path}: "
+                    f"{saved_sig['split_digest']} != {bundle.split_digest}"
+                )
             mismatches = {
                 k: (saved_sig.get(k), expected_sig[k])
                 for k in expected_sig
@@ -496,19 +531,26 @@ class AmpereSFLOrchestrator:
             if self.cfg.phase1_checkpoint_save:
                 save_path = Path(self.cfg.phase1_checkpoint_save)
                 save_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    {
-                        "signature": expected_sig,
-                        "client_state": global_client_state,
-                        "aux_state": global_aux_state,
-                        "phase1_client_train_sec": telemetry.phase1_client_train_sec,
-                        "phase1_model_comm_bytes": telemetry.phase1_model_comm_bytes,
-                        "aux_eval": aux_eval,
-                        "contributors_per_class": bundle.contributors_per_class,
-                    },
-                    save_path,
-                )
-                print(f"[PPAV] Saved Phase 1 checkpoint to {save_path}", flush=True)
+                with checkpoint_lock(save_path):
+                    if not save_path.exists():
+                        sig_to_save = dict(expected_sig)
+                        if bundle.split_digest:
+                            sig_to_save["split_digest"] = bundle.split_digest
+                        torch.save(
+                            {
+                                "signature": sig_to_save,
+                                "client_state": global_client_state,
+                                "aux_state": global_aux_state,
+                                "phase1_client_train_sec": telemetry.phase1_client_train_sec,
+                                "phase1_model_comm_bytes": telemetry.phase1_model_comm_bytes,
+                                "aux_eval": aux_eval,
+                                "contributors_per_class": bundle.contributors_per_class,
+                                "partition_summary": bundle.partition_summary,
+                            },
+                            save_path,
+                        )
+                        print(f"[PPAV] Saved Phase 1 checkpoint to {save_path}", flush=True)
+                telemetry.phase1_checkpoint_sha256 = sha256_file(save_path)
 
         telemetry.phase1_aux_test_acc = float(aux_eval["accuracy"])
         telemetry.phase1_aux_macro_f1 = float(aux_eval["macro_f1"])
@@ -544,22 +586,28 @@ class AmpereSFLOrchestrator:
         }
         telemetry.phase2_extract_sec = time.perf_counter() - t_extract
 
+        # Separate deterministic RNG stream for Phase 2 sampling/aggregation so checkpoint
+        # loading and fresh Phase 1 training yield identical downstream draws & selections.
+        phase2_rng = np.random.default_rng(self.cfg.seed * 1009 + 7)
+        rng = phase2_rng
+
         # Optional shared alignment state for Method 3 (multi_proto) or balanced concat quotas
         shared_state: dict[str, Any] | None = None
-        if (
-            isinstance(aggregator, ConcatAggregator)
-            and self.cfg.aggregation.concat_sampling == "class_balanced"
-            and self.cfg.aggregation.concat_total_budget is not None
-        ):
-            quotas = compute_balanced_client_quotas(
-                client_labels={cid: pair[1] for cid, pair in client_raw_activations.items()},
-                num_classes=bundle.num_classes,
-                total_budget=self.cfg.aggregation.concat_total_budget,
-            )
+        if isinstance(aggregator, ConcatAggregator):
             shared_state = {
-                "concat_class_quotas": quotas,
                 "session_id": f"{base_session_id}_final",
+                "client_sample_ids": dict(bundle.client_extract_sample_ids),
             }
+            if (
+                self.cfg.aggregation.concat_sampling == "class_balanced"
+                and self.cfg.aggregation.concat_total_budget is not None
+            ):
+                quotas = compute_balanced_client_quotas(
+                    client_labels={cid: pair[1] for cid, pair in client_raw_activations.items()},
+                    num_classes=bundle.num_classes,
+                    total_budget=self.cfg.aggregation.concat_total_budget,
+                )
+                shared_state["concat_class_quotas"] = quotas
         elif isinstance(aggregator, MultiProtoAggregator):
             anchors = initialize_shared_anchors(
                 num_classes=bundle.num_classes,
@@ -652,25 +700,69 @@ class AmpereSFLOrchestrator:
             flush=True,
         )
         t_agg = time.perf_counter()
-        encrypted_aggregate = agg_server.aggregate_encrypted_uploads(uploads, rng=rng)
-        telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
-        telemetry.aggregate_ciphertext_bytes += encrypted_aggregate.total_bytes
+        try:
+            encrypted_aggregate = agg_server.aggregate_encrypted_uploads(uploads, rng=rng)
+            telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
+            telemetry.aggregate_ciphertext_bytes += encrypted_aggregate.total_bytes
 
-        print(
-            f"[PPAV] Phase 2c: decrypting aggregate (agg took {telemetry.phase2_aggregate_sec:.2f}s)...",
-            flush=True,
-        )
-        t_dec = time.perf_counter()
-        decrypted_vectors = crypto.decrypt_batch_with_gate(
-            encrypted_aggregate.encrypted_vectors,
-            pub_ctx=pub_ctx,
-            gate=decryption_gate,
-            manifest=encrypted_aggregate.manifest,
-            direct_secret=direct_secret,
-            verify_aggregate_fn=encrypted_aggregate.verify_aggregate_fn,
-        )
-        server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
-        telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
+            print(
+                f"[PPAV] Phase 2c: decrypting aggregate (agg took {telemetry.phase2_aggregate_sec:.2f}s)...",
+                flush=True,
+            )
+            t_dec = time.perf_counter()
+            decrypted_vectors = crypto.decrypt_batch_with_gate(
+                encrypted_aggregate.encrypted_vectors,
+                pub_ctx=pub_ctx,
+                gate=decryption_gate,
+                manifest=encrypted_aggregate.manifest,
+                direct_secret=direct_secret,
+                verify_aggregate_fn=encrypted_aggregate.verify_aggregate_fn,
+            )
+            server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
+            telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
+        except PolicyViolationError as exc:
+            if self.cfg.ampere.suppressed_class_fallback != "none+aux_probs":
+                raise
+            # Every class blocked under strict policy: record refusal + aux-only eval without
+            # fabricating a server accuracy.
+            telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
+            telemetry.policy_blocked_all_classes = True
+            telemetry.suppressed_classes = list(range(bundle.num_classes))
+            telemetry.aggregation_stats = {
+                "policy_refusal": True,
+                "policy_refusal_reason": str(exc),
+                "suppressed_classes": list(range(bundle.num_classes)),
+            }
+            telemetry.finalize_comm_metrics()
+            telemetry.dual_fallback_eval = {
+                "policy_blocked_all_classes": True,
+                "policy_refusal_reason": str(exc),
+                "phase3_model_digest": "",
+                "none": None,
+                "aux_probs": None,
+                "aux_only_on_refusal": aux_eval,
+                "policy_breakdown": {
+                    "num_classes": int(bundle.num_classes),
+                    "num_eligible_classes": 0,
+                    "num_suppressed_classes": int(bundle.num_classes),
+                    "class_coverage_ratio": 0.0,
+                    "suppressed_classes": list(range(bundle.num_classes)),
+                    "suppressed_sample_fraction": 1.0,
+                    "mean_recall_eligible": None,
+                    "mean_recall_suppressed": float(np.mean(list(aux_eval["per_class_acc"].values())))
+                    if isinstance(aux_eval.get("per_class_acc"), dict) and aux_eval["per_class_acc"]
+                    else None,
+                },
+            }
+            telemetry.final_test_acc = 0.0
+            telemetry.server_gain_acc = 0.0
+            telemetry.finalize_timing_metrics()
+            telemetry.total_runtime_sec = time.perf_counter() - t_start
+            if save_outputs:
+                save_run_artifacts(
+                    self.cfg.output_dir, self.cfg, telemetry, skip_summary_csv=skip_summary_csv
+                )
+            return telemetry
         if decryption_gate is not None:
             telemetry.phase2_custodian_verify_sec = float(decryption_gate.total_verify_sec)
             telemetry.phase2_key_reconstruct_sec = float(decryption_gate.total_reconstruct_sec)
@@ -715,8 +807,19 @@ class AmpereSFLOrchestrator:
             effective_kd_alpha = 0.5
         telemetry.aux_kd_alpha = float(effective_kd_alpha)
 
+        # Separate deterministic PyTorch RNG stream for Phase 3 head init & minibatch order
+        torch.manual_seed(self.cfg.seed * 1009 + 13)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(self.cfg.seed * 1009 + 13)
+
         t_p3 = time.perf_counter()
         if clf_mode in {"deep_tail", "aux_kd_deep"}:
+            # Re-instantiate fresh server head under the deterministic Phase 3 RNG stream
+            fresh_split = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
+            train_server = TrainingServer(
+                server_net=fresh_split.server_net,
+                num_classes=bundle.num_classes,
+            )
             dp_ids = self.gpu_ids if (self.cfg.use_data_parallel and len(self.gpu_ids) > 1) else None
             train_server.train_on_activations(
                 server_dataset,
@@ -729,7 +832,7 @@ class AmpereSFLOrchestrator:
                 suppressed_classes=telemetry.suppressed_classes,
             )
             active_server = train_server
-        elif clf_mode in {"gaussian_nb", "lda", "qda"}:
+        elif clf_mode in {"gaussian_nb", "lda", "qda", "fedcgs_global"}:
             stat_clf = build_statistical_classifier(
                 mode=clf_mode,
                 dataset=server_dataset,
@@ -760,6 +863,14 @@ class AmpereSFLOrchestrator:
         else:
             raise ValueError(f"Unsupported server_classifier_mode: {clf_mode}")
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
+        telemetry.phase3_model_digest = state_dict_sha256(active_server.server_net.state_dict())
+        wl = getattr(active_server, "last_train_workload", None)
+        if isinstance(wl, dict):
+            telemetry.server_training_examples = int(wl.get("server_training_examples", 0))
+            telemetry.server_batches_per_epoch = int(wl.get("server_batches_per_epoch", 0))
+            telemetry.server_optimizer_steps = int(wl.get("server_optimizer_steps", 0))
+        else:
+            telemetry.server_training_examples = int(len(server_dataset.activations))
 
         fusion_mode = self.cfg.ampere.prediction_fusion_mode
         if fusion_mode != "none":
@@ -839,6 +950,52 @@ class AmpereSFLOrchestrator:
                 device=self.device,
                 params=fusion_params,
             )
+        elif self.cfg.ampere.suppressed_class_fallback == "none+aux_probs":
+            # Same-model paired evaluation: evaluate both none and aux_probs on the exact same
+            # trained Phase 3 head without releasing a second aggregate.
+            eval_none = active_server.evaluate_end_to_end(
+                split_model.client_net,
+                bundle.test_loader,
+                self.device,
+                aux_head=split_model.aux_head,
+                suppressed_classes=telemetry.suppressed_classes,
+                fallback_mode="none",
+            )
+            eval_aux = active_server.evaluate_end_to_end(
+                split_model.client_net,
+                bundle.test_loader,
+                self.device,
+                aux_head=split_model.aux_head,
+                suppressed_classes=telemetry.suppressed_classes,
+                fallback_mode="aux_probs",
+            )
+            if not telemetry.suppressed_classes:
+                assert abs(float(eval_none["accuracy"]) - float(eval_aux["accuracy"])) <= 1e-12, (
+                    "Expected identical accuracy for none vs aux_probs when suppressed set is empty."
+                )
+            # Compute test class counts for suppressed_sample_fraction
+            test_cls_counts: dict[int, int] = {c: 0 for c in range(bundle.num_classes)}
+            for _, t_lbls in bundle.test_loader:
+                for c_val in t_lbls.tolist():
+                    test_cls_counts[int(c_val)] = test_cls_counts.get(int(c_val), 0) + 1
+            bd_none = TrainingServer.compute_policy_eval_breakdown(
+                eval_none, telemetry.suppressed_classes, bundle.num_classes, test_cls_counts
+            )
+            bd_aux = TrainingServer.compute_policy_eval_breakdown(
+                eval_aux, telemetry.suppressed_classes, bundle.num_classes, test_cls_counts
+            )
+            telemetry.dual_fallback_eval = {
+                "policy_blocked_all_classes": False,
+                "phase3_model_digest": telemetry.phase3_model_digest,
+                "suppression_reasons": dict(
+                    telemetry.aggregation_stats.get("suppression_reasons", {})
+                ),
+                "none": {**eval_none, "breakdown": bd_none},
+                "aux_probs": {**eval_aux, "breakdown": bd_aux},
+                "fallback_gain_acc": float(eval_aux["accuracy"]) - float(eval_none["accuracy"]),
+                "fallback_gain_macro_f1": float(eval_aux["macro_f1"]) - float(eval_none["macro_f1"]),
+            }
+            eval_res = eval_aux
         else:
             eval_res = active_server.evaluate_end_to_end(
                 split_model.client_net,
@@ -866,7 +1023,9 @@ class AmpereSFLOrchestrator:
         )
 
         if save_outputs:
-            out_path = save_run_artifacts(self.cfg.output_dir, self.cfg, telemetry)
+            out_path = save_run_artifacts(
+                self.cfg.output_dir, self.cfg, telemetry, skip_summary_csv=skip_summary_csv
+            )
             print(f"[PPAV] Saved metrics and config to {out_path}")
 
         return telemetry

@@ -333,6 +333,27 @@ class RegularizedQDAClassifier(nn.Module):
         return scores.masked_fill(~self.active_mask.unsqueeze(0), -1e9)
 
 
+class FedCGSGlobalClassifier(nn.Module):
+    """Closed-form FedCGS Gaussian discriminant using shared total empirical covariance."""
+
+    def __init__(self, class_statistics: dict[str, Any], num_classes: int) -> None:
+        super().__init__()
+        self.num_classes = int(num_classes)
+        weights = np.asarray(class_statistics["fedcgs_weights"], dtype=np.float32)
+        biases = np.asarray(class_statistics["fedcgs_bias"], dtype=np.float32)
+        active = np.asarray(class_statistics["active_mask"], dtype=bool)
+        if weights.shape[0] != self.num_classes:
+            raise ValueError(f"Expected {self.num_classes} classes in fedcgs_weights, got {weights.shape[0]}")
+        self.register_buffer("weights", torch.from_numpy(weights))
+        self.register_buffer("biases", torch.from_numpy(biases))
+        self.register_buffer("active_mask", torch.from_numpy(active))
+
+    def forward(self, feats: torch.Tensor) -> torch.Tensor:
+        z_flat = feats.reshape(int(feats.shape[0]), -1)
+        scores = z_flat @ self.weights.T + self.biases.unsqueeze(0)
+        return scores.masked_fill(~self.active_mask.unsqueeze(0), -1e9)
+
+
 class SyntheticLinearClassifier(nn.Module):
     """Single linear classifier calibrated on synthetic activations (CCVR/FedCGS-style)."""
 
@@ -398,6 +419,15 @@ def build_statistical_classifier(
             class_statistics=dataset.class_statistics,
             num_classes=num_classes,
             reg_alpha=cfg.stat_reg_alpha,
+        )
+    if mode == "fedcgs_global":
+        if dataset.class_statistics is None or "fedcgs_weights" not in dataset.class_statistics:
+            raise ValueError(
+                "server_classifier_mode='fedcgs_global' requires fedcgs_global class_statistics."
+            )
+        return FedCGSGlobalClassifier(
+            class_statistics=dataset.class_statistics,
+            num_classes=num_classes,
         )
     if mode in {"linear_calib", "aux_kd_linear"}:
         return SyntheticLinearClassifier(act_dim=act_dim, num_classes=num_classes)

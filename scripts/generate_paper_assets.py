@@ -429,7 +429,29 @@ def main() -> None:
         default=None,
         help="Destination directory for generated tables & figures (default: <results-dir>/paper_assets).",
     )
+    parser.add_argument(
+        "--approved-manifest",
+        default=None,
+        help="Path to v2 approved_manifest.json (preferred: generates all v2 stats/tables/claims strictly from approved runs).",
+    )
+    parser.add_argument(
+        "--require-plots",
+        action="store_true",
+        help="Fail with non-zero exit code if required vector plots cannot be rendered (e.g. missing matplotlib).",
+    )
     args = parser.parse_args()
+
+    if args.approved_manifest:
+        man_path = Path(args.approved_manifest)
+        assets_dir = (
+            Path(args.assets_dir) if args.assets_dir else man_path.parent / "paper_assets_v2"
+        )
+        generate_assets_from_approved_manifest(
+            manifest_path=man_path,
+            assets_dir=assets_dir,
+            require_plots=bool(args.require_plots),
+        )
+        return
 
     results_dir = Path(args.results_dir)
     assets_dir = Path(args.assets_dir) if args.assets_dir else results_dir / "paper_assets"
@@ -733,6 +755,582 @@ def _generate_paired_comparisons(
         _write_csv(assets_dir / "paired_comparisons.csv", rows)
         with (assets_dir / "paired_comparisons.json").open("w", encoding="utf-8") as fh:
             json.dump(json_out, fh, indent=2)
+
+
+# ==============================================================================
+# V2 APPROVED-MANIFEST ANALYSIS (HOLM PRIMARY FAMILY, SECONDARY, POLICY, PRIVACY)
+# ==============================================================================
+
+_T_CRIT_95 = {
+    1: 12.7062047364,
+    2: 4.3026527299,
+    3: 3.1824463053,
+    4: 2.7764451052,
+    5: 2.5705818366,
+    6: 2.4469118488,
+    7: 2.3646242510,
+    8: 2.3060041350,
+    9: 2.2621571627,
+    10: 2.2281388520,
+}
+
+
+def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
+    """Step-down Holm-Bonferroni adjustment preserving original input order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda kv: kv[1])
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        factor = m - rank
+        val = min(1.0, max(running_max, float(p) * factor))
+        running_max = val
+        adjusted[orig_idx] = val
+    return adjusted
+
+
+def compute_paired_summary(
+    deltas_pp: list[float],
+    seeds: list[int],
+) -> dict[str, Any]:
+    """Compute paired mean, sample SD, unadjusted 95% t CI, Cohen's dz, and exact two-sided p."""
+    n = len(deltas_pp)
+    arr = np.asarray(deltas_pp, dtype=np.float64)
+    if n == 0:
+        return {
+            "n_paired": 0,
+            "paired_seeds": [],
+            "per_seed_delta_pp": {},
+            "mean_pp": None,
+            "sd_pp": None,
+            "ci95_low_pp": None,
+            "ci95_high_pp": None,
+            "cohens_dz": None,
+            "t_stat": None,
+            "p_value_two_sided": None,
+            "zero_variance": False,
+        }
+    mean_d = float(np.mean(arr))
+    if n == 1:
+        return {
+            "n_paired": 1,
+            "paired_seeds": list(seeds),
+            "per_seed_delta_pp": {str(seeds[0]): float(arr[0])},
+            "mean_pp": mean_d,
+            "sd_pp": None,
+            "ci95_low_pp": None,
+            "ci95_high_pp": None,
+            "cohens_dz": None,
+            "t_stat": None,
+            "p_value_two_sided": None,
+            "zero_variance": False,
+        }
+
+    sd_d = float(np.std(arr, ddof=1))
+    se_d = sd_d / math.sqrt(n)
+    t_crit = _T_CRIT_95.get(n - 1, 1.9599639845)
+    zero_var = sd_d <= 1e-15
+    if zero_var:
+        if abs(mean_d) <= 1e-15:
+            t_val = 0.0
+            p_val = 1.0
+            dz = 0.0
+        else:
+            t_val = math.copysign(math.inf, mean_d)
+            p_val = 0.0
+            dz = math.copysign(math.inf, mean_d)
+        ci_low = mean_d
+        ci_high = mean_d
+    else:
+        t_val = mean_d / se_d
+        dz = mean_d / sd_d
+        p_val = _student_t_two_sided_pvalue(t_val, n - 1)
+        ci_low = mean_d - t_crit * se_d
+        ci_high = mean_d + t_crit * se_d
+
+    return {
+        "n_paired": n,
+        "paired_seeds": list(seeds),
+        "per_seed_delta_pp": {str(s): float(d) for s, d in zip(seeds, arr.tolist())},
+        "mean_pp": mean_d,
+        "sd_pp": sd_d,
+        "ci95_low_pp": ci_low,
+        "ci95_high_pp": ci_high,
+        "cohens_dz": dz,
+        "t_stat": t_val,
+        "p_value_two_sided": p_val,
+        "zero_variance": zero_var,
+    }
+
+
+def _load_approved_entry_payload(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Load the metrics payload for one approved manifest entry (legacy metrics.json or v2 attempt)."""
+    path_str = entry.get("attempt_path")
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.exists():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if entry.get("source_version") == "smc2027_v2":
+        return data.get("metrics") or {}
+    return data
+
+
+def _render_v2_comm_vs_acc_plot(
+    agg_by_ds_arm: dict[tuple[str, float, str], dict[str, Any]],
+    assets_dir: Path,
+    require_plots: bool,
+) -> list[str]:
+    """Render vector PDF + PNG accuracy-vs-upload plot from approved v2 manifest."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        if require_plots:
+            raise RuntimeError("matplotlib is required (--require-plots) to generate vector figures.") from exc
+        print("[Assets-V2] matplotlib not installed; skipping v2 vector plot.")
+        return []
+
+    datasets = ["cifar10", "cifar100", "gtsrb", "eurosat"]
+    ds_titles = {"cifar10": "CIFAR-10", "cifar100": "CIFAR-100", "gtsrb": "GTSRB", "eurosat": "EuroSAT"}
+    arm_styles = [
+        ("amp_full", "Ampere Full (Deep)", "o", "#1f2937"),
+        ("amp_sec_linear", "Ampere SecAgg-Budget (Linear)", "s", "#d97706"),
+        ("amp_he_linear", "Ampere CKKS-Budget (Linear)", "D", "#b45309"),
+        ("sec_linear", "PPAV SecAgg (Linear)", "^", "#047857"),
+        ("he_linear", "PPAV CKKS-Verified (Linear)", "v", "#0284c7"),
+        ("fedcgs", "FedCGS (Matched Features)", "P", "#7c3aed"),
+        ("ccvr", "CCVR (Matched Features)", "X", "#be185d"),
+    ]
+
+    fig, axes = plt.subplots(1, 4, figsize=(14.5, 3.4), sharey=False)
+    for ax, ds in zip(axes, datasets):
+        for arm, label, marker, color in arm_styles:
+            rec = agg_by_ds_arm.get((ds, 0.5, arm))
+            if not rec or rec["n_seeds"] == 0:
+                continue
+            x = max(float(rec["upload_mib_mean"]), 1e-3)
+            y = float(rec["acc_pct_mean"])
+            yerr = float(rec["acc_pct_sd"]) if rec["acc_pct_sd"] is not None else 0.0
+            ax.errorbar(x, y, yerr=yerr, fmt=marker, color=color, markersize=6, capsize=3, label=label)
+        ax.set_xscale("log")
+        ax.set_title(ds_titles[ds], fontsize=10)
+        ax.set_xlabel("Phase 2 Upload (MiB, log)", fontsize=8.5)
+        ax.grid(True, linestyle="--", alpha=0.35)
+    axes[0].set_ylabel("Test Accuracy (%)", fontsize=9)
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="lower center", ncol=4, fontsize=8, frameon=False, bbox_to_anchor=(0.5, -0.08))
+    fig.tight_layout()
+    pdf_path = assets_dir / "v2_comm_vs_acc.pdf"
+    png_path = assets_dir / "v2_comm_vs_acc.png"
+    fig.savefig(pdf_path, bbox_inches="tight")
+    fig.savefig(png_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    return [str(pdf_path), str(png_path)]
+
+
+def generate_assets_from_approved_manifest(
+    manifest_path: str | Path,
+    assets_dir: str | Path,
+    *,
+    require_plots: bool = False,
+) -> dict[str, Any]:
+    """Generate all SMC 2027 v2 statistical analyses, tables, claims, and plots strictly from an approved manifest."""
+    mpath = Path(manifest_path)
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    out = Path(assets_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    entries: list[dict[str, Any]] = manifest.get("entries", [])
+    exclusions: list[dict[str, Any]] = manifest.get("exclusions", [])
+
+    # Partition into approved utility cells, approved privacy audits, and pending/missing cells
+    utility_cells: dict[tuple[str, float, str, int], dict[str, Any]] = {}
+    privacy_cells: dict[tuple[str, float, int], dict[str, Any]] = {}
+    missing_cells: list[dict[str, Any]] = []
+    per_seed_rows: list[dict[str, Any]] = []
+
+    for entry in entries:
+        row = entry["matrix_row"]
+        disp = entry["disposition"]
+        ds = str(row["dataset"]).lower()
+        alpha = float(row["alpha"])
+        seed = int(row["seed"])
+        arm = str(row["arm"])
+
+        if disp not in {"approved_reuse", "approved_v2"}:
+            missing_cells.append(
+                {
+                    "logical_key": entry["logical_key"],
+                    "block": row["block"],
+                    "dataset": ds,
+                    "alpha": alpha,
+                    "seed": seed,
+                    "arm": arm,
+                    "disposition": disp,
+                    "reason": entry.get("reason", ""),
+                }
+            )
+            continue
+
+        payload = _load_approved_entry_payload(entry)
+        if payload is None:
+            missing_cells.append(
+                {
+                    "logical_key": entry["logical_key"],
+                    "block": row["block"],
+                    "dataset": ds,
+                    "alpha": alpha,
+                    "seed": seed,
+                    "arm": arm,
+                    "disposition": "artifact_missing_on_disk",
+                    "reason": f"missing:{entry.get('attempt_path')}",
+                }
+            )
+            continue
+
+        if row["action"] == "new_audit" or arm == "member_audit":
+            privacy_cells[(ds, alpha, seed)] = {
+                "entry": entry,
+                "report": payload,
+            }
+            continue
+
+        utility_cells[(ds, alpha, arm, seed)] = {
+            "entry": entry,
+            "metrics": payload,
+        }
+
+        dual = payload.get("dual_fallback_eval") or {}
+        dual_none_acc = (dual.get("none") or {}).get("accuracy") if isinstance(dual, dict) else None
+        dual_aux_acc = (dual.get("aux_probs") or {}).get("accuracy") if isinstance(dual, dict) else None
+        per_seed_rows.append(
+            {
+                "logical_key": entry["logical_key"],
+                "block": row["block"],
+                "dataset": ds,
+                "alpha": alpha,
+                "seed": seed,
+                "arm": arm,
+                "tag": row["tag"],
+                "source_version": entry.get("source_version"),
+                "terminal_state": entry.get("terminal_state"),
+                "aux_acc_pct": round(float(payload.get("phase1_aux_test_acc", 0.0)) * 100.0, 4),
+                "final_acc_pct": round(float(payload.get("final_test_acc", 0.0)) * 100.0, 4),
+                "macro_f1_pct": round(float(payload.get("final_macro_f1", 0.0)) * 100.0, 4),
+                "worst_class_acc_pct": round(float(payload.get("worst_class_acc", 0.0)) * 100.0, 4),
+                "upload_mib": round(float(payload.get("total_upload_ciphertext_mib", 0.0)), 6),
+                "total_proto_mib": round(float(payload.get("total_protocol_comm_mib", 0.0)), 6),
+                "server_sec": round(float(payload.get("phase3_server_train_sec", 0.0)), 4),
+                "suppressed_classes": len(payload.get("suppressed_classes") or []),
+                "dual_none_acc_pct": round(float(dual_none_acc) * 100.0, 4) if dual_none_acc is not None else "",
+                "dual_aux_acc_pct": round(float(dual_aux_acc) * 100.0, 4) if dual_aux_acc is not None else "",
+            }
+        )
+
+    _write_csv(out / "v2_per_seed_metrics.csv", per_seed_rows)
+    if exclusions:
+        _write_csv(out / "v2_exclusions.csv", exclusions)
+
+    missingness_report = {
+        "manifest_path": str(mpath),
+        "total_matrix_rows": len(entries),
+        "approved_utility_cells": len(utility_cells),
+        "approved_privacy_cells": len(privacy_cells),
+        "missing_or_pending_cells": len(missing_cells),
+        "disposition_counts": manifest.get("disposition_counts", {}),
+        "missing_cells": missing_cells,
+    }
+    (out / "v2_missingness_report.json").write_text(
+        json.dumps(missingness_report, indent=2), encoding="utf-8"
+    )
+
+    # Aggregated stats per (dataset, alpha, arm)
+    grouped_arm: dict[tuple[str, float, str], list[dict[str, Any]]] = defaultdict(list)
+    for (ds, alpha, arm, _seed), obj in sorted(utility_cells.items()):
+        grouped_arm[(ds, alpha, arm)].append(obj["metrics"])
+
+    agg_rows: list[dict[str, Any]] = []
+    agg_lookup: dict[tuple[str, float, str], dict[str, Any]] = {}
+    for (ds, alpha, arm), mlist in sorted(grouped_arm.items()):
+        accs = [float(m.get("final_test_acc", 0.0)) * 100.0 for m in mlist]
+        f1s = [float(m.get("final_macro_f1", 0.0)) * 100.0 for m in mlist]
+        worsts = [float(m.get("worst_class_acc", 0.0)) * 100.0 for m in mlist]
+        ups = [float(m.get("total_upload_ciphertext_mib", 0.0)) for m in mlist]
+        tots = [float(m.get("total_protocol_comm_mib", 0.0)) for m in mlist]
+        s_secs = [float(m.get("phase3_server_train_sec", 0.0)) for m in mlist]
+        n = len(mlist)
+        rec = {
+            "dataset": ds,
+            "alpha": alpha,
+            "arm": arm,
+            "n_seeds": n,
+            "acc_pct_mean": float(np.mean(accs)),
+            "acc_pct_sd": float(np.std(accs, ddof=1)) if n > 1 else None,
+            "macro_f1_pct_mean": float(np.mean(f1s)),
+            "macro_f1_pct_sd": float(np.std(f1s, ddof=1)) if n > 1 else None,
+            "worst_class_pct_mean": float(np.mean(worsts)),
+            "upload_mib_mean": float(np.mean(ups)),
+            "total_proto_mib_mean": float(np.mean(tots)),
+            "server_sec_mean": float(np.mean(s_secs)),
+        }
+        agg_rows.append(rec)
+        agg_lookup[(ds, alpha, arm)] = rec
+    _write_csv(out / "v2_aggregated_by_arm.csv", agg_rows)
+
+    def _paired_arm_comparison(
+        ds: str, alpha: float, arm_a: str, arm_b: str, label: str
+    ) -> dict[str, Any]:
+        seeds_a = {s for (d, a, ar, s) in utility_cells if d == ds and abs(a - alpha) < 1e-6 and ar == arm_a}
+        seeds_b = {s for (d, a, ar, s) in utility_cells if d == ds and abs(a - alpha) < 1e-6 and ar == arm_b}
+        common = sorted(seeds_a & seeds_b)
+        deltas = [
+            (
+                float(utility_cells[(ds, alpha, arm_a, s)]["metrics"]["final_test_acc"])
+                - float(utility_cells[(ds, alpha, arm_b, s)]["metrics"]["final_test_acc"])
+            )
+            * 100.0
+            for s in common
+        ]
+        summary = compute_paired_summary(deltas, common)
+        return {
+            "label": label,
+            "dataset": ds,
+            "alpha": alpha,
+            "arm_a": arm_a,
+            "arm_b": arm_b,
+            "ci_note": "unadjusted_paired_95_t_ci",
+            **summary,
+        }
+
+    # 1. Primary 4-dataset utility family (SecAgg Linear - Ampere SecAgg-Budget Linear) + Holm-Bonferroni
+    primary_list = [
+        _paired_arm_comparison(ds, 0.5, "sec_linear", "amp_sec_linear", f"{ds}: sec_linear - amp_sec_linear")
+        for ds in ("cifar10", "cifar100", "gtsrb", "eurosat")
+    ]
+    valid_p_indices = [i for i, r in enumerate(primary_list) if r["p_value_two_sided"] is not None]
+    raw_ps = [float(primary_list[i]["p_value_two_sided"]) for i in valid_p_indices]
+    holm_ps = holm_bonferroni_adjust(raw_ps)
+    for i, r in enumerate(primary_list):
+        r["p_value_holm_primary_family"] = None
+    for idx_pos, hp in zip(valid_p_indices, holm_ps):
+        primary_list[idx_pos]["p_value_holm_primary_family"] = hp
+
+    _write_csv(
+        out / "v2_primary_family_holm.csv",
+        [
+            {k: v for k, v in r.items() if k not in {"paired_seeds", "per_seed_delta_pp"}}
+            | {"paired_seeds": ",".join(str(s) for s in r["paired_seeds"])}
+            for r in primary_list
+        ],
+    )
+    (out / "v2_primary_family_holm.json").write_text(
+        json.dumps(primary_list, indent=2), encoding="utf-8"
+    )
+
+    # 2. Secondary comparisons (same-head, prior-work, deep, policy strict/fallback, stress a=0.1)
+    secondary_list: list[dict[str, Any]] = []
+    for ds in ("cifar10", "cifar100", "gtsrb", "eurosat"):
+        secondary_list.extend(
+            [
+                _paired_arm_comparison(ds, 0.5, "he_linear", "amp_he_linear", f"{ds}: he_linear - amp_he_linear"),
+                _paired_arm_comparison(ds, 0.5, "sec_deep", "amp_sec", f"{ds}: sec_deep - amp_sec"),
+                _paired_arm_comparison(ds, 0.5, "he_deep", "amp_he", f"{ds}: he_deep - amp_he"),
+                _paired_arm_comparison(ds, 0.5, "plain_linear", "fedcgs", f"{ds}: plain_linear - fedcgs"),
+                _paired_arm_comparison(ds, 0.5, "plain_linear", "ccvr", f"{ds}: plain_linear - ccvr"),
+                _paired_arm_comparison(ds, 0.5, "sec_linear", "amp_full", f"{ds}: sec_linear - amp_full (abs cost)"),
+            ]
+        )
+    # Same-model strict fallback gain (aux_probs - none) & strict vs permissive
+    for ds, alpha in [("cifar10", 0.5), ("cifar100", 0.5), ("gtsrb", 0.5), ("eurosat", 0.5), ("cifar10", 0.1)]:
+        seeds_s = sorted(
+            s for (d, a, ar, s) in utility_cells if d == ds and abs(a - alpha) < 1e-6 and ar == "strict_dual"
+        )
+        fb_deltas, fb_seeds = [], []
+        strict_minus_perm_none, strict_minus_perm_aux, sp_seeds = [], [], []
+        coverages = []
+        for s in seeds_s:
+            m_strict = utility_cells[(ds, alpha, "strict_dual", s)]["metrics"]
+            dual = m_strict.get("dual_fallback_eval") or {}
+            if dual.get("none") is not None and dual.get("aux_probs") is not None:
+                acc_n = float(dual["none"]["accuracy"]) * 100.0
+                acc_a = float(dual["aux_probs"]["accuracy"]) * 100.0
+                fb_deltas.append(acc_a - acc_n)
+                fb_seeds.append(s)
+                bd = dual["aux_probs"].get("breakdown") or {}
+                if "class_coverage_ratio" in bd:
+                    coverages.append(float(bd["class_coverage_ratio"]))
+                if (ds, alpha, "he_deep", s) in utility_cells:
+                    acc_perm = float(utility_cells[(ds, alpha, "he_deep", s)]["metrics"]["final_test_acc"]) * 100.0
+                    strict_minus_perm_none.append(acc_n - acc_perm)
+                    strict_minus_perm_aux.append(acc_a - acc_perm)
+                    sp_seeds.append(s)
+        secondary_list.append(
+            {
+                "label": f"{ds} a={alpha}: strict_dual (aux_probs - none)",
+                "dataset": ds,
+                "alpha": alpha,
+                "arm_a": "strict_dual.aux_probs",
+                "arm_b": "strict_dual.none",
+                "mean_class_coverage": float(np.mean(coverages)) if coverages else None,
+                **compute_paired_summary(fb_deltas, fb_seeds),
+            }
+        )
+        secondary_list.append(
+            {
+                "label": f"{ds} a={alpha}: strict_none - permissive_he_deep",
+                "dataset": ds,
+                "alpha": alpha,
+                "arm_a": "strict_dual.none",
+                "arm_b": "he_deep",
+                "mean_class_coverage": float(np.mean(coverages)) if coverages else None,
+                **compute_paired_summary(strict_minus_perm_none, sp_seeds),
+            }
+        )
+        secondary_list.append(
+            {
+                "label": f"{ds} a={alpha}: strict_aux_probs - permissive_he_deep",
+                "dataset": ds,
+                "alpha": alpha,
+                "arm_a": "strict_dual.aux_probs",
+                "arm_b": "he_deep",
+                "mean_class_coverage": float(np.mean(coverages)) if coverages else None,
+                **compute_paired_summary(strict_minus_perm_aux, sp_seeds),
+            }
+        )
+
+    _write_csv(
+        out / "v2_secondary_comparisons.csv",
+        [
+            {k: v for k, v in r.items() if k not in {"paired_seeds", "per_seed_delta_pp"}}
+            | {"paired_seeds": ",".join(str(s) for s in r.get("paired_seeds", []))}
+            for r in secondary_list
+        ],
+    )
+    (out / "v2_secondary_comparisons.json").write_text(
+        json.dumps(secondary_list, indent=2), encoding="utf-8"
+    )
+
+    # 3. Contributor privacy summary (permissive & strict, eligible-matched)
+    priv_rows: list[dict[str, Any]] = []
+    for (ds, alpha, seed), obj in sorted(privacy_cells.items()):
+        rep = obj["report"]
+        for pol_name, pol_res in (rep.get("policies") or {}).items():
+            cov = pol_res.get("coverage") or {}
+            reg = pol_res.get("regimes_eligible_matched") or {}
+            pd = pol_res.get("paired_differences_eligible") or {}
+            mia = pol_res.get("membership_inference_eligible") or {}
+            priv_rows.append(
+                {
+                    "dataset": ds,
+                    "alpha": alpha,
+                    "seed": seed,
+                    "policy": pol_name,
+                    "class_coverage_ratio": cov.get("class_coverage_ratio"),
+                    "eligible_targets": cov.get("eligible_target_count"),
+                    "suppressed_targets": cov.get("suppressed_target_count"),
+                    "p00b_label_psnr": (reg.get("P00b_class_label_only_decoder") or {}).get("psnr_db", {}).get("mean"),
+                    "p01_ampere_psnr": (reg.get("P01_plaintext_ampere") or {}).get("psnr_db", {}).get("mean"),
+                    "p03_mean_psnr": (reg.get("P03_ppav_class_proto_mean") or {}).get("psnr_db", {}).get("mean"),
+                    "p03_single_draw_psnr": (reg.get("P03_ppav_class_proto_single_draw") or {}).get("psnr_db", {}).get("mean"),
+                    "p03_oracle_best_psnr": (reg.get("P03_ppav_class_proto_best_synth_oracle") or {}).get("psnr_db", {}).get("mean"),
+                    "psnr_drop_ampere_to_ppav": pd.get("psnr_drop_ampere_to_ppav_mean_db"),
+                    "mia_ppav_mean_auc": mia.get("ppav_class_mean_mia_auc"),
+                    "mia_aux_lrt_auc": mia.get("ppav_complete_stats_aux_lrt_mia_auc"),
+                    "mia_phase1_loss_auc": mia.get("phase1_model_aux_loss_mia_auc"),
+                }
+            )
+    _write_csv(out / "v2_privacy_summary.csv", priv_rows)
+    (out / "v2_privacy_summary.json").write_text(
+        json.dumps(priv_rows, indent=2), encoding="utf-8"
+    )
+
+    # 4. Dynamic LaTeX main 4-dataset table (actual observed seed counts — never hardcoded 3!)
+    observed_n = sorted({r["n_seeds"] for r in agg_rows if r["alpha"] == 0.5 and r["n_seeds"] > 0})
+    n_caption = str(observed_n[0]) if len(observed_n) == 1 else f"{min(observed_n)}--{max(observed_n)}" if observed_n else "0"
+    tex_lines = [
+        "\\begin{table}[t]",
+        "\\centering",
+        f"\\caption{{Matched Four-Dataset Comparison from Approved V2 Manifest (Mean $\\pm$ SD over {n_caption} Seeds; $\\alpha=0.5$).}}",
+        "\\label{tab:v2_main_4ds}",
+        "\\resizebox{\\columnwidth}{!}{%",
+        "\\begin{tabular}{llcccc}",
+        "\\toprule",
+        "Dataset & Arm & $N$ & Acc. (\\%) & Macro-F1 (\\%) & Upload (MiB) \\\\",
+        "\\midrule",
+    ]
+    arm_order = [
+        "amp_full",
+        "amp_sec",
+        "amp_sec_linear",
+        "sec_deep",
+        "sec_linear",
+        "amp_he",
+        "amp_he_linear",
+        "he_deep",
+        "he_linear",
+        "plain_linear",
+        "fedcgs",
+        "ccvr",
+    ]
+    for ds in ("cifar10", "cifar100", "gtsrb", "eurosat"):
+        wrote_any = False
+        for arm in arm_order:
+            rec = agg_lookup.get((ds, 0.5, arm))
+            if not rec:
+                continue
+            wrote_any = True
+            acc_s = (
+                f"${rec['acc_pct_mean']:.2f} \\pm {rec['acc_pct_sd']:.2f}$"
+                if rec["acc_pct_sd"] is not None
+                else f"${rec['acc_pct_mean']:.2f}$"
+            )
+            f1_s = (
+                f"${rec['macro_f1_pct_mean']:.2f} \\pm {rec['macro_f1_pct_sd']:.2f}$"
+                if rec["macro_f1_pct_sd"] is not None
+                else f"${rec['macro_f1_pct_mean']:.2f}$"
+            )
+            arm_esc = arm.replace("_", "\\_")
+            tex_lines.append(
+                f"{ds.upper()} & {arm_esc} & {rec['n_seeds']} & {acc_s} & {f1_s} & {rec['upload_mib_mean']:.3f} \\\\"
+            )
+        if wrote_any:
+            tex_lines.append("\\midrule")
+    if tex_lines[-1] == "\\midrule":
+        tex_lines.pop()
+    tex_lines.extend(["\\bottomrule", "\\end{tabular}%", "}", "\\end{table}"])
+    (out / "v2_table_main_4ds.tex").write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
+
+    # 5. Vector figures
+    plots_written = _render_v2_comm_vs_acc_plot(agg_lookup, out, require_plots=require_plots)
+
+    # 6. Machine-readable claims bundle
+    claims = {
+        "schema_version": "smc2027_v2_claims_1.0",
+        "manifest_path": str(mpath),
+        "inclusion_counts": {
+            "total_matrix_rows": len(entries),
+            "approved_utility_cells": len(utility_cells),
+            "approved_privacy_cells": len(privacy_cells),
+            "missing_or_pending_cells": len(missing_cells),
+        },
+        "primary_family_holm": primary_list,
+        "secondary_comparisons": secondary_list,
+        "privacy_summary_rows": len(priv_rows),
+        "plots_written": plots_written,
+    }
+    (out / "v2_claims.json").write_text(json.dumps(claims, indent=2), encoding="utf-8")
+    print(
+        f"[Assets-V2] Generated approved-manifest assets in {out} | "
+        f"utility={len(utility_cells)} privacy={len(privacy_cells)} missing={len(missing_cells)}"
+    )
+    return claims
 
 
 if __name__ == "__main__":

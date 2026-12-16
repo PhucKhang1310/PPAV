@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 import numpy as np
 import torch
@@ -146,7 +147,53 @@ class TrainingServer:
             history.append({"epoch": float(epoch), "loss": avg_loss})
 
         self.server_net = base_net
+        self.last_train_workload = {
+            "server_training_examples": int(num_samples),
+            "usable_samples": int(usable_samples),
+            "server_batch_size": int(batch_size),
+            "server_batches_per_epoch": int((usable_samples + batch_size - 1) // max(batch_size, 1)),
+            "server_optimizer_steps": int(
+                cfg.server_epochs * ((usable_samples + batch_size - 1) // max(batch_size, 1))
+            ),
+        }
         return history
+
+    @staticmethod
+    def compute_policy_eval_breakdown(
+        eval_res: dict[str, float | dict[str, float]],
+        suppressed_classes: list[int],
+        num_classes: int,
+        test_class_counts: dict[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Compute coverage, suppressed sample fraction, and eligible/suppressed recall."""
+        sup_set = sorted(set(int(c) for c in suppressed_classes))
+        elig_set = [c for c in range(int(num_classes)) if c not in sup_set]
+        per_cls = eval_res.get("per_class_acc", {})
+        assert isinstance(per_cls, dict)
+
+        elig_recalls = [float(per_cls[str(c)]) for c in elig_set if str(c) in per_cls]
+        sup_recalls = [float(per_cls[str(c)]) for c in sup_set if str(c) in per_cls]
+
+        sup_sample_frac: float | None = None
+        if test_class_counts:
+            total_n = sum(int(v) for v in test_class_counts.values())
+            sup_n = sum(int(test_class_counts.get(c, 0)) for c in sup_set)
+            sup_sample_frac = float(sup_n / max(total_n, 1))
+
+        return {
+            "num_classes": int(num_classes),
+            "num_eligible_classes": len(elig_set),
+            "num_suppressed_classes": len(sup_set),
+            "class_coverage_ratio": float(len(elig_set) / max(int(num_classes), 1)),
+            "suppressed_classes": sup_set,
+            "suppressed_sample_fraction": sup_sample_frac,
+            "mean_recall_eligible": float(np.mean(elig_recalls)) if elig_recalls else None,
+            # Explicitly None (undefined) when no classes are suppressed
+            "mean_recall_suppressed": float(np.mean(sup_recalls)) if sup_recalls else None,
+            "accuracy": float(eval_res["accuracy"]),
+            "macro_f1": float(eval_res["macro_f1"]),
+            "worst_class_acc": float(eval_res["worst_class_acc"]),
+        }
 
     @staticmethod
     def _summarize_predictions(

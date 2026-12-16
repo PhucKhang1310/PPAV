@@ -11,6 +11,8 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -146,6 +148,13 @@ class ConcatAggregator(ActivationAggregator):
             or pub_ctx.metadata.get("session_id", "")
         )
 
+        raw_sample_ids_map = (shared_state or {}).get("client_sample_ids") or {}
+        raw_ids: np.ndarray | None = None
+        if client_id in raw_sample_ids_map and len(raw_sample_ids_map[client_id]) == len(acts):
+            raw_ids = np.asarray(raw_sample_ids_map[client_id], dtype=np.int64)
+        else:
+            raw_ids = np.arange(len(acts), dtype=np.int64)
+
         quotas_all = (shared_state or {}).get("concat_class_quotas")
         if self.concat_sampling == "class_balanced" and quotas_all is not None and client_id in quotas_all:
             client_quota: Mapping[int, int] = quotas_all[client_id]
@@ -164,22 +173,28 @@ class ConcatAggregator(ActivationAggregator):
             if selected_indices:
                 acts = acts[selected_indices]
                 lbls = lbls[selected_indices]
+                sel_ids = raw_ids[selected_indices]
             else:
                 acts = acts[:0]
                 lbls = lbls[:0]
+                sel_ids = raw_ids[:0]
         elif (
             self.max_activations_per_client is not None
             and len(acts) > self.max_activations_per_client
         ):
-            idx = rng.choice(len(acts), size=self.max_activations_per_client, replace=False)
+            idx = np.sort(rng.choice(len(acts), size=self.max_activations_per_client, replace=False))
             acts = acts[idx]
             lbls = lbls[idx]
+            sel_ids = raw_ids[idx]
+        else:
+            sel_ids = raw_ids
 
         enc_vectors: list[EncryptedVector] = [
             crypto.encrypt_tensor(acts[i], pub_ctx) for i in range(len(acts))
         ]
         total_bytes = sum(v.size_bytes for v in enc_vectors)
         plaintext_bytes = int(acts.nbytes)
+        label_bytes = int(lbls.nbytes)
         attestation = self._build_attestation(
             client_id=client_id,
             vectors=enc_vectors,
@@ -190,7 +205,12 @@ class ConcatAggregator(ActivationAggregator):
         return ClientUpload(
             client_id=client_id,
             method=self.method,
-            payload={"vectors": enc_vectors, "labels": lbls},
+            payload={
+                "vectors": enc_vectors,
+                "labels": lbls,
+                "selected_sample_ids": sel_ids,
+                "label_bytes": label_bytes,
+            },
             total_bytes=total_bytes,
             plaintext_bytes=plaintext_bytes,
             num_raw_samples=len(acts),
@@ -206,14 +226,24 @@ class ConcatAggregator(ActivationAggregator):
     ) -> EncryptedAggregate:
         all_vectors: list[EncryptedVector] = []
         all_labels: list[np.ndarray] = []
+        selected_ids_by_client: dict[str, list[int]] = {}
+        total_label_bytes = 0
         for upload in uploads:
             all_vectors.extend(upload.payload["vectors"])
             all_labels.append(upload.payload["labels"])
+            if "selected_sample_ids" in upload.payload:
+                selected_ids_by_client[upload.client_id] = [
+                    int(i) for i in np.asarray(upload.payload["selected_sample_ids"]).tolist()
+                ]
+            total_label_bytes += int(upload.payload.get("label_bytes", 0))
 
         concat_labels = (
             np.concatenate(all_labels, axis=0) if all_labels else np.zeros((0,), dtype=np.int64)
         )
         total_bytes = sum(v.size_bytes for v in all_vectors)
+        ids_digest = hashlib.sha256(
+            json.dumps(selected_ids_by_client, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         session_id = str(pub_ctx.metadata.get("session_id", ""))
         release_scope = str(pub_ctx.metadata.get("release_scope", ""))
         manifest = self._build_manifest(
@@ -224,6 +254,7 @@ class ConcatAggregator(ActivationAggregator):
                 "num_samples": len(all_vectors),
                 "concat_sampling": self.concat_sampling,
                 "concat_total_budget": self.concat_total_budget,
+                "selected_sample_ids_sha256": ids_digest,
             },
             session_id=session_id,
             release_scope=release_scope,
@@ -236,6 +267,10 @@ class ConcatAggregator(ActivationAggregator):
                 "labels": concat_labels,
                 "concat_sampling": self.concat_sampling,
                 "concat_total_budget": self.concat_total_budget,
+                "selected_sample_ids_by_client": selected_ids_by_client,
+                "selected_sample_ids_sha256": ids_digest,
+                "label_bytes": total_label_bytes,
+                "activation_payload_bytes": total_bytes,
             },
             manifest=manifest,
             total_bytes=total_bytes,
@@ -254,6 +289,15 @@ class ConcatAggregator(ActivationAggregator):
         per_cls_counts = {
             str(int(c)): int(np.sum(labels == c)) for c in sorted(set(labels.tolist()))
         }
+        target_budget = aggregate.metadata.get("concat_total_budget")
+        act_dim = int(np.prod(acts.shape[1:]))
+        realized_fp32_bytes = int(len(acts) * act_dim * 4)
+        target_fp32_bytes = int(target_budget * act_dim * 4) if target_budget is not None else realized_fp32_bytes
+        payload_dev_pct = (
+            100.0 * (realized_fp32_bytes - target_fp32_bytes) / float(max(target_fp32_bytes, 1))
+            if target_budget is not None
+            else 0.0
+        )
         return DecryptedTrainingSet(
             activations=acts,
             hard_labels=labels,
@@ -261,7 +305,12 @@ class ConcatAggregator(ActivationAggregator):
             stats={
                 "num_training_samples": int(len(acts)),
                 "concat_sampling": str(aggregate.metadata.get("concat_sampling", self.concat_sampling)),
-                "concat_total_budget": aggregate.metadata.get("concat_total_budget"),
+                "concat_total_budget": target_budget,
                 "selected_samples_per_class": per_cls_counts,
+                "selected_sample_ids_sha256": aggregate.metadata.get("selected_sample_ids_sha256", ""),
+                "realized_fp32_activation_bytes": realized_fp32_bytes,
+                "target_fp32_activation_bytes": target_fp32_bytes,
+                "payload_deviation_pct": float(payload_dev_pct),
+                "label_bytes": int(aggregate.metadata.get("label_bytes", 0)),
             },
         )

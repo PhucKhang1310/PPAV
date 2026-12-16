@@ -19,6 +19,8 @@ Evaluates adversarial exposure regimes against a trained client submodel:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -1479,6 +1481,7 @@ def evaluate_privacy_regimes(
 
     return {
         "dataset": bundle.dataset_name,
+        "target_population": "legacy_test_generalization_check",
         "backbone": cfg.model.backbone,
         "cut_layer": cfg.model.cut_layer,
         "bottleneck_channels": cfg.model.bottleneck_channels,
@@ -1503,6 +1506,701 @@ def evaluate_privacy_regimes(
         "membership_inference_audit": mia_audit,
         "multi_release_cumulative_audit": multi_release_audit,
         "P04_singleton_audit": singleton_audit,
+    }
+
+
+def _digest_int_list(ids: list[int]) -> str:
+    return hashlib.sha256(
+        json.dumps([int(i) for i in ids], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def build_contributor_privacy_splits(
+    bundle: DatasetBundle,
+    *,
+    num_targets_per_class: int = 10,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build strictly disjoint contributor-member, nonmember, and shadow splits.
+
+    - Member targets are drawn exclusively from the accepted client extraction loaders
+      (the exact images whose activations enter the PPAV statistical aggregate).
+    - Nonmember targets are class-matched (equal count per class) from the held-out test set.
+    - Shadow decoder training pool uses ONLY the remaining held-out test images, strictly
+      disjoint from both member targets and nonmember targets.
+    """
+    client_ids = sorted(bundle.client_extract_loaders.keys())
+    train_imgs_list: list[torch.Tensor] = []
+    train_lbls_list: list[torch.Tensor] = []
+    train_ids_list: list[int] = []
+    train_client_list: list[str] = []
+
+    synth_offset = 0
+    for cid in client_ids:
+        loader = bundle.client_extract_loaders[cid]
+        c_imgs_parts, c_lbls_parts = [], []
+        for imgs, lbls in loader:
+            c_imgs_parts.append(imgs)
+            c_lbls_parts.append(lbls)
+        c_imgs = torch.cat(c_imgs_parts, dim=0) if c_imgs_parts else torch.empty((0, 3, 32, 32))
+        c_lbls = torch.cat(c_lbls_parts, dim=0) if c_lbls_parts else torch.empty((0,), dtype=torch.long)
+        n_c = int(len(c_lbls))
+        if cid in bundle.client_extract_sample_ids and len(bundle.client_extract_sample_ids[cid]) == n_c:
+            c_ids = [int(i) for i in bundle.client_extract_sample_ids[cid]]
+        else:
+            c_ids = list(range(synth_offset, synth_offset + n_c))
+        synth_offset += n_c
+        train_imgs_list.append(c_imgs)
+        train_lbls_list.append(c_lbls)
+        train_ids_list.extend(c_ids)
+        train_client_list.extend([cid] * n_c)
+
+    all_train_imgs = torch.cat(train_imgs_list, dim=0)
+    all_train_lbls = torch.cat(train_lbls_list, dim=0).long()
+    all_train_ids = np.asarray(train_ids_list, dtype=np.int64)
+    cohort_id_set = set(train_ids_list)
+
+    test_imgs_parts, test_lbls_parts = [], []
+    for imgs, lbls in bundle.test_loader:
+        test_imgs_parts.append(imgs)
+        test_lbls_parts.append(lbls)
+    all_test_imgs = torch.cat(test_imgs_parts, dim=0)
+    all_test_lbls = torch.cat(test_lbls_parts, dim=0).long()
+    n_test = int(len(all_test_lbls))
+    if bundle.test_sample_ids and len(bundle.test_sample_ids) == n_test:
+        all_test_ids = np.asarray([int(i) for i in bundle.test_sample_ids], dtype=np.int64)
+    else:
+        # Offset synthetic IDs beyond train IDs so disjointness invariant is exact
+        base_test = max(train_ids_list, default=-1) + 100000
+        all_test_ids = np.arange(base_test, base_test + n_test, dtype=np.int64)
+
+    member_positions: list[int] = []
+    nonmember_positions: list[int] = []
+    per_class_matched_counts: dict[str, int] = {}
+    shortages: dict[str, dict[str, int]] = {}
+    noncontributor_classes: list[int] = []
+
+    for cls in range(bundle.num_classes):
+        tr_pos = torch.where(all_train_lbls == cls)[0].numpy()
+        te_pos = torch.where(all_test_lbls == cls)[0].numpy()
+        if len(tr_pos) == 0:
+            noncontributor_classes.append(cls)
+        # Keep at least half of held-out class samples (or >=1 when possible) for shadow pool
+        max_te_for_target = len(te_pos) if len(te_pos) <= 1 else max(1, len(te_pos) - 1)
+        matched = min(int(num_targets_per_class), int(len(tr_pos)), int(max_te_for_target))
+        per_class_matched_counts[str(cls)] = int(matched)
+        if matched < int(num_targets_per_class):
+            shortages[str(cls)] = {
+                "requested": int(num_targets_per_class),
+                "matched": int(matched),
+                "available_members": int(len(tr_pos)),
+                "available_nonmembers": int(len(te_pos)),
+            }
+        if matched <= 0:
+            continue
+        cls_rng = np.random.default_rng(int(seed) * 7919 + int(cls) * 101 + 17)
+        sel_tr = np.sort(cls_rng.choice(tr_pos, size=matched, replace=False))
+        sel_te = np.sort(cls_rng.choice(te_pos, size=matched, replace=False))
+        member_positions.extend(sel_tr.tolist())
+        nonmember_positions.extend(sel_te.tolist())
+
+    nonmember_pos_set = set(nonmember_positions)
+    shadow_positions = [i for i in range(n_test) if i not in nonmember_pos_set]
+
+    member_ids = [int(all_train_ids[i]) for i in member_positions]
+    nonmember_ids = [int(all_test_ids[i]) for i in nonmember_positions]
+    shadow_ids = [int(all_test_ids[i]) for i in shadow_positions]
+
+    # Strict disjointness & contributor-inclusion invariants
+    member_id_set = set(member_ids)
+    nonmember_id_set = set(nonmember_ids)
+    shadow_id_set = set(shadow_ids)
+    assert member_id_set.issubset(cohort_id_set), "Member targets must belong to accepted upload cohort."
+    assert nonmember_id_set.isdisjoint(shadow_id_set), "Nonmember targets must be disjoint from shadow set."
+    # On datasets with shared global index space (e.g., EuroSAT), train and test IDs must also be disjoint
+    if bundle.dataset_name.lower() == "eurosat":
+        assert member_id_set.isdisjoint(nonmember_id_set), "EuroSAT member & nonmember IDs must be disjoint."
+        assert member_id_set.isdisjoint(shadow_id_set), "EuroSAT member & shadow IDs must be disjoint."
+    assert len(member_positions) == len(nonmember_positions), "Member and nonmember targets must be class-matched."
+
+    member_lbls = all_train_lbls[member_positions]
+    nonmember_lbls = all_test_lbls[nonmember_positions]
+    assert torch.equal(member_lbls, nonmember_lbls), "Member and nonmember target labels must align 1:1."
+
+    return {
+        "member_imgs": all_train_imgs[member_positions],
+        "member_lbls": member_lbls,
+        "member_ids": member_ids,
+        "member_clients": [train_client_list[i] for i in member_positions],
+        "nonmember_imgs": all_test_imgs[nonmember_positions],
+        "nonmember_lbls": nonmember_lbls,
+        "nonmember_ids": nonmember_ids,
+        "shadow_imgs": all_test_imgs[shadow_positions],
+        "shadow_lbls": all_test_lbls[shadow_positions],
+        "shadow_ids": shadow_ids,
+        "per_class_matched_counts": per_class_matched_counts,
+        "shortages": shortages,
+        "noncontributor_classes": noncontributor_classes,
+        "split_digests": {
+            "member_target_ids_sha256": _digest_int_list(member_ids),
+            "nonmember_target_ids_sha256": _digest_int_list(nonmember_ids),
+            "shadow_ids_sha256": _digest_int_list(shadow_ids),
+            "bundle_split_digest": str(bundle.split_digest),
+        },
+    }
+
+
+def evaluate_contributor_privacy_audit(
+    cfg: ExperimentConfig,
+    checkpoint_path: str | Path,
+    bundle: DatasetBundle,
+    device: torch.device,
+    *,
+    num_targets_per_class: int = 10,
+    decoder_epochs: int = 25,
+    whitebox_refine_steps: int = 50,
+    synth_draws_per_target: int = 5,
+    covariance_mode: str = "diagonal",
+    covariance_shrinkage: float = 0.05,
+    evaluate_complete_stats: bool = True,
+    distmatch_steps: int = 60,
+    distmatch_batch_size: int = 8,
+    policies: tuple[str, ...] = ("permissive", "strict"),
+    crypto_scheme: str = "ckks",
+) -> dict[str, Any]:
+    """Primary contributor-based privacy audit evaluating actual contributing images under isolated policies.
+
+    Addresses Section 6 of the SMC 2027 plan:
+      - Member inversion targets come directly from accepted client uploads.
+      - Shadow decoder training pool is strictly disjoint from both member and nonmember targets.
+      - Evaluates permissive (1, 1, 1.0) and strict (3, 10, 0.8) releases in isolated simulations.
+      - Separates eligible, suppressed, and noncontributor classes; NEVER imputes a suppressed
+        mean or scores a withheld class as zero reconstruction quality.
+      - Reports matched-ID comparisons on the eligible subset alongside ordinary single-draw AND
+        labeled oracle best-of-K synthetic reconstruction results.
+    """
+    ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
+    split_model = build_split_model(cfg.model, num_classes=bundle.num_classes)
+    split_model.client_net.load_state_dict(ckpt["client_state"])
+    client_net = split_model.client_net.to(device).eval()
+    aux_head = None
+    if "aux_state" in ckpt:
+        split_model.aux_head.load_state_dict(ckpt["aux_state"])
+        aux_head = split_model.aux_head.to(device).eval()
+
+    mean, std = get_dataset_normalization(bundle.dataset_name)
+    splits = build_contributor_privacy_splits(
+        bundle, num_targets_per_class=num_targets_per_class, seed=cfg.seed
+    )
+
+    member_imgs: torch.Tensor = splits["member_imgs"]
+    member_lbls: torch.Tensor = splits["member_lbls"]
+    nonmember_imgs: torch.Tensor = splits["nonmember_imgs"]
+    nonmember_lbls: torch.Tensor = splits["nonmember_lbls"]
+    shadow_imgs: torch.Tensor = splits["shadow_imgs"]
+    shadow_lbls: torch.Tensor = splits["shadow_lbls"]
+
+    member_rgb = denormalize_images(member_imgs.to(device), mean, std)
+    shadow_rgb_cpu = denormalize_images(shadow_imgs, mean, std).detach().cpu()
+
+    # Pre-extract shadow activations once
+    shadow_act_parts: list[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, len(shadow_imgs), 128):
+            b = shadow_imgs[start : start + 128].to(device)
+            shadow_act_parts.append(client_net(b).detach().cpu().numpy().astype(np.float32))
+    shadow_acts_np = np.concatenate(shadow_act_parts, axis=0)
+    shadow_lbls_np = shadow_lbls.numpy().astype(np.int64)
+
+    # Fit shadow-only decoders once (strictly zero access to member or nonmember targets)
+    emp_cls_rgb: dict[int, torch.Tensor] = {}
+    for cls in range(bundle.num_classes):
+        c_pos = torch.where(shadow_lbls == cls)[0]
+        emp_cls_rgb[cls] = shadow_rgb_cpu[c_pos].mean(dim=0) if len(c_pos) > 0 else torch.full((3, 32, 32), 0.5)
+    p00a_recon = torch.stack([emp_cls_rgb[int(y)] for y in member_lbls.tolist()], dim=0).to(device)
+    p00a_psnr_all = compute_psnr(p00a_recon, member_rgb)
+    p00a_ssim_all = compute_ssim(p00a_recon, member_rgb)
+
+    label_decoder = train_class_label_decoder(
+        shadow_labels=shadow_lbls,
+        shadow_rgb=shadow_rgb_cpu,
+        num_classes=bundle.num_classes,
+        device=device,
+        epochs=decoder_epochs,
+        seed=cfg.seed,
+    )
+    with torch.no_grad():
+        p00b_recon = label_decoder(member_lbls.to(device).long())
+    p00b_psnr_all = compute_psnr(p00b_recon, member_rgb)
+    p00b_ssim_all = compute_ssim(p00b_recon, member_rgb)
+
+    decoder = train_inversion_decoder(
+        client_net=client_net,
+        shadow_images=shadow_imgs,
+        mean=mean,
+        std=std,
+        device=device,
+        epochs=decoder_epochs,
+        seed=cfg.seed,
+    )
+
+    # Extract exact member & nonmember target activations + aux loss/confidence (1:1 aligned)
+    with torch.no_grad():
+        member_z = client_net(member_imgs.to(device))
+        nonmember_z = client_net(nonmember_imgs.to(device))
+        p01_recon = decoder(member_z)
+    if whitebox_refine_steps > 0:
+        p01_recon = _whitebox_refine(
+            client_net, p01_recon, member_z.detach(), mean, std, steps=whitebox_refine_steps
+        )
+    p01_psnr_all = compute_psnr(p01_recon, member_rgb)
+    p01_ssim_all = compute_ssim(p01_recon, member_rgb)
+
+    # P02: Individual activation CKKS (or configured backend) round-trip
+    backend = build_crypto_backend(
+        CryptoConfig(
+            scheme=crypto_scheme,
+            ckks_poly_modulus_degree=cfg.crypto.ckks_poly_modulus_degree,
+            ckks_coeff_mod_bit_sizes=list(cfg.crypto.ckks_coeff_mod_bit_sizes),
+            ckks_global_scale_bits=cfg.crypto.ckks_global_scale_bits,
+        )
+    )
+    indiv_pub, indiv_sec = backend.keygen()
+    member_z_np = member_z.detach().cpu().numpy().astype(np.float32)
+    nonmember_z_np = nonmember_z.detach().cpu().numpy().astype(np.float32)
+    enc_indiv = [backend.encrypt_tensor(member_z_np[i], indiv_pub) for i in range(len(member_z_np))]
+    dec_indiv = backend.decrypt_batch_from_key_bytes(enc_indiv, indiv_sec.serialized, indiv_pub)
+    z_ckks_t = torch.from_numpy(np.stack(dec_indiv, axis=0).astype(np.float32)).to(device)
+    ckks_act_l2_err = float(torch.mean(torch.norm((z_ckks_t - member_z).flatten(1), dim=1)).item())
+
+    with torch.no_grad():
+        p02_recon = decoder(z_ckks_t)
+    if whitebox_refine_steps > 0:
+        p02_recon = _whitebox_refine(
+            client_net, p02_recon, z_ckks_t.detach(), mean, std, steps=whitebox_refine_steps
+        )
+    p02_psnr_all = compute_psnr(p02_recon, member_rgb)
+    p02_ssim_all = compute_ssim(p02_recon, member_rgb)
+
+    # Phase-1 model MIA baseline scores (1:1 aligned on member_targets vs nonmember_targets)
+    m_aux_losses = m_aux_confs = nm_aux_losses = nm_aux_confs = None
+    if aux_head is not None:
+        with torch.no_grad():
+            m_logits = aux_head(member_z)
+            m_y = member_lbls.to(device)
+            m_aux_losses = F.cross_entropy(m_logits, m_y, reduction="none").detach().cpu().numpy()
+            m_aux_confs = F.softmax(m_logits, dim=1).gather(1, m_y.unsqueeze(1)).squeeze(1).detach().cpu().numpy()
+
+            nm_logits = aux_head(nonmember_z)
+            nm_y = nonmember_lbls.to(device)
+            nm_aux_losses = F.cross_entropy(nm_logits, nm_y, reduction="none").detach().cpu().numpy()
+            nm_aux_confs = F.softmax(nm_logits, dim=1).gather(1, nm_y.unsqueeze(1)).squeeze(1).detach().cpu().numpy()
+
+    # Extract all client activations once for isolated policy release simulations
+    client_ids = sorted(bundle.client_extract_loaders.keys())
+    per_client_extracted: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    with torch.no_grad():
+        for cid in client_ids:
+            c_acts, c_lbls = [], []
+            for imgs, lbls in bundle.client_extract_loaders[cid]:
+                feats_t = client_net(imgs.to(device))
+                c_acts.append(feats_t.detach().cpu().numpy().astype(np.float32))
+                c_lbls.append(lbls.numpy().astype(np.int64))
+            per_client_extracted[cid] = (
+                np.concatenate(c_acts, axis=0),
+                np.concatenate(c_lbls, axis=0),
+            )
+
+    # Pre-train complete-stats surrogate decoder once on disjoint shadow pool
+    use_cov_flag = covariance_mode == "channel_shared"
+    stats_decoder = None
+    if evaluate_complete_stats:
+        stats_decoder = train_complete_stats_decoder(
+            shadow_acts=shadow_acts_np,
+            shadow_labels=shadow_lbls_np,
+            shadow_rgb=shadow_rgb_cpu,
+            num_classes=bundle.num_classes,
+            device=device,
+            include_cov_channels=use_cov_flag,
+            epochs=max(min(decoder_epochs, 20), 5),
+            seed=cfg.seed,
+        )
+
+    aux_means, aux_vars, aux_chols = _compute_aux_class_stats(
+        shadow_acts_np,
+        shadow_lbls_np,
+        num_classes=bundle.num_classes,
+        compute_cov=use_cov_flag,
+        shrinkage=covariance_shrinkage,
+    )
+
+    # Policy definitions (evaluated in strictly isolated fresh sessions/gates!)
+    policy_specs = {
+        "permissive": {"min_class_contributors": 1, "min_class_samples": 1, "max_client_class_share": 1.0},
+        "strict": {"min_class_contributors": 3, "min_class_samples": 10, "max_client_class_share": 0.8},
+    }
+
+    policy_reports: dict[str, Any] = {}
+    for pol_name in policies:
+        if pol_name not in policy_specs:
+            raise ValueError(f"Unsupported policy name for privacy audit: {pol_name}")
+        p_cfg = policy_specs[pol_name]
+        pol_rng = np.random.default_rng(cfg.seed * 131 + (1 if pol_name == "permissive" else 2))
+
+        pub_ctx, pol_secret = backend.keygen()
+        auth_keys = DecryptionGate.generate_client_auth_keys(client_ids)
+        pub_ctx.metadata["client_ids"] = list(client_ids)
+        pub_ctx.metadata["session_id"] = f"contrib_priv_{pol_name}_{cfg.seed}"
+        pub_ctx.metadata["release_scope"] = f"contrib_scope_{pol_name}_{cfg.seed}"
+        pol_agg_cfg = AggregationConfig(
+            method="class_proto",
+            estimate_variance=True,
+            synthetic_samples_per_prototype=0,
+            min_class_contributors=int(p_cfg["min_class_contributors"]),
+            min_class_samples=int(p_cfg["min_class_samples"]),
+            max_client_class_share=float(p_cfg["max_client_class_share"]),
+            pack_classes=True,
+            covariance_mode=covariance_mode,
+            covariance_shrinkage=covariance_shrinkage,
+        )
+        gate = build_decryption_gate(
+            secret=pol_secret,
+            pub_ctx=pub_ctx,
+            shamir_cfg=cfg.shamir,
+            client_auth_keys=auth_keys,
+            agg_cfg=pol_agg_cfg,
+        )
+        aggregator = ClassProtoAggregator(
+            num_classes=bundle.num_classes,
+            estimate_variance=True,
+            synthetic_samples_per_prototype=0,
+            min_class_contributors=int(p_cfg["min_class_contributors"]),
+            min_class_samples=int(p_cfg["min_class_samples"]),
+            max_client_class_share=float(p_cfg["max_client_class_share"]),
+            pack_classes=True,
+            covariance_mode=covariance_mode,
+            covariance_shrinkage=covariance_shrinkage,
+        )
+        uploads = [
+            aggregator.client_prepare(
+                client_id=cid,
+                activations=per_client_extracted[cid][0],
+                labels=per_client_extracted[cid][1],
+                crypto=backend,
+                pub_ctx=pub_ctx,
+                auth_key=auth_keys[cid],
+                rng=pol_rng,
+            )
+            for cid in client_ids
+        ]
+
+        try:
+            enc_agg = aggregator.server_aggregate(uploads, backend, pub_ctx, pol_rng)
+            dec_vecs = backend.decrypt_batch_with_gate(
+                enc_agg.encrypted_vectors,
+                pub_ctx=pub_ctx,
+                gate=gate,
+                manifest=enc_agg.manifest,
+                direct_secret=None if gate is not None else pol_secret,
+                verify_aggregate_fn=enc_agg.verify_aggregate_fn,
+            )
+            stats_bundle = extract_class_statistics(
+                dec_vecs, enc_agg, covariance_shrinkage=covariance_shrinkage
+            )
+            all_blocked = False
+            refusal_reason = None
+        except PolicyViolationError as exc:
+            all_blocked = True
+            refusal_reason = str(exc)
+            stats_bundle = {
+                "means": {},
+                "variances": {},
+                "stds": {},
+                "counts": {},
+                "channel_corrs": {},
+                "channel_chols": {},
+                "has_channel_cov": False,
+                "suppressed_classes": [
+                    c for c in range(bundle.num_classes) if c not in splits["noncontributor_classes"]
+                ],
+                "suppression_reasons": {},
+            }
+
+        class_means: dict[int, np.ndarray] = stats_bundle["means"]
+        class_vars: dict[int, np.ndarray] = stats_bundle["variances"]
+        class_stds: dict[int, np.ndarray] = stats_bundle["stds"]
+        class_counts: dict[int, int] = stats_bundle["counts"]
+        class_corrs: dict[int, np.ndarray] = stats_bundle["channel_corrs"]
+        class_chols: dict[int, np.ndarray] = stats_bundle["channel_chols"]
+        use_cov = bool(stats_bundle.get("has_channel_cov", False)) and bool(class_chols)
+
+        eligible_classes = sorted(int(c) for c in class_means.keys())
+        noncontrib_set = set(int(c) for c in splits["noncontributor_classes"])
+        suppressed_classes = sorted(
+            c for c in range(bundle.num_classes) if c not in eligible_classes and c not in noncontrib_set
+        )
+
+        # Select ONLY eligible member targets (NEVER impute or zero-score suppressed classes!)
+        elig_set = set(eligible_classes)
+        elig_pos = [i for i, y in enumerate(member_lbls.tolist()) if int(y) in elig_set]
+        sup_pos = [i for i, y in enumerate(member_lbls.tolist()) if int(y) in set(suppressed_classes)]
+
+        coverage = {
+            "policy_name": pol_name,
+            "thresholds": dict(p_cfg),
+            "all_classes_suppressed": all_blocked,
+            "policy_refusal_reason": refusal_reason,
+            "eligible_classes": eligible_classes,
+            "suppressed_classes": suppressed_classes,
+            "noncontributor_classes": sorted(noncontrib_set),
+            "class_coverage_ratio": float(len(eligible_classes) / max(bundle.num_classes, 1)),
+            "eligible_target_count": len(elig_pos),
+            "suppressed_target_count": len(sup_pos),
+            "total_member_targets": int(len(member_lbls)),
+            "target_coverage_ratio": float(len(elig_pos) / max(len(member_lbls), 1)),
+            "eligible_target_ids_sha256": _digest_int_list([splits["member_ids"][i] for i in elig_pos]),
+        }
+
+        if not elig_pos:
+            policy_reports[pol_name] = {
+                "coverage": coverage,
+                "regimes_eligible_matched": {},
+                "membership_inference_eligible": None,
+                "note": "No eligible classes released under this policy; suppressed classes are withheld and not imputed.",
+            }
+            continue
+
+        elig_idx_t = torch.tensor(elig_pos, dtype=torch.long, device=device)
+        elig_lbls = member_lbls[elig_pos]
+        elig_rgb = member_rgb[elig_idx_t]
+
+        # Matched-ID baseline scores on the exact eligible subset
+        regimes_pol: dict[str, Any] = {
+            "P00a_class_label_only_empirical": {
+                "psnr_db": _summarize_metric(p00a_psnr_all[elig_idx_t]),
+                "ssim": _summarize_metric(p00a_ssim_all[elig_idx_t]),
+            },
+            "P00b_class_label_only_decoder": {
+                "psnr_db": _summarize_metric(p00b_psnr_all[elig_idx_t]),
+                "ssim": _summarize_metric(p00b_ssim_all[elig_idx_t]),
+            },
+            "P01_plaintext_ampere": {
+                "psnr_db": _summarize_metric(p01_psnr_all[elig_idx_t]),
+                "ssim": _summarize_metric(p01_ssim_all[elig_idx_t]),
+            },
+            "P02_decrypted_ckks_concat": {
+                "psnr_db": _summarize_metric(p02_psnr_all[elig_idx_t]),
+                "ssim": _summarize_metric(p02_ssim_all[elig_idx_t]),
+            },
+        }
+
+        # P03a: Released global class mean mu_c
+        mean_z_elig = torch.from_numpy(
+            np.stack([class_means[int(y)] for y in elig_lbls.tolist()], axis=0)
+        ).to(device)
+        with torch.no_grad():
+            p03_mean_recon = decoder(mean_z_elig)
+        if whitebox_refine_steps > 0:
+            p03_mean_recon = _whitebox_refine(
+                client_net, p03_mean_recon, mean_z_elig.detach(), mean, std, steps=whitebox_refine_steps
+            )
+        p03_mean_psnr = compute_psnr(p03_mean_recon, elig_rgb)
+        p03_mean_ssim = compute_ssim(p03_mean_recon, elig_rgb)
+        regimes_pol["P03_ppav_class_proto_mean"] = {
+            "psnr_db": _summarize_metric(p03_mean_psnr),
+            "ssim": _summarize_metric(p03_mean_ssim),
+        }
+
+        # P03 synthetic draws: report BOTH ordinary single draw (k=0) AND labeled oracle best-of-K!
+        single_psnr: torch.Tensor | None = None
+        single_ssim: torch.Tensor | None = None
+        best_synth_psnr = torch.full_like(p03_mean_psnr, -1e9)
+        best_synth_ssim = torch.full_like(p03_mean_ssim, -1e9)
+        for k_idx in range(max(synth_draws_per_target, 1)):
+            synth_list = [
+                sample_structured_gaussian(
+                    mean=class_means[int(y)],
+                    std=class_stds[int(y)],
+                    chol=class_chols.get(int(y)) if use_cov else None,
+                    num_samples=1,
+                    rng=pol_rng,
+                )[0]
+                for y in elig_lbls.tolist()
+            ]
+            synth_z = torch.from_numpy(np.stack(synth_list, axis=0)).to(device)
+            with torch.no_grad():
+                synth_recon = decoder(synth_z)
+            cur_psnr = compute_psnr(synth_recon, elig_rgb)
+            cur_ssim = compute_ssim(synth_recon, elig_rgb)
+            if k_idx == 0:
+                single_psnr = cur_psnr
+                single_ssim = cur_ssim
+            best_synth_psnr = torch.maximum(best_synth_psnr, cur_psnr)
+            best_synth_ssim = torch.maximum(best_synth_ssim, cur_ssim)
+
+        assert single_psnr is not None and single_ssim is not None
+        regimes_pol["P03_ppav_class_proto_single_draw"] = {
+            "selection_mode": "ordinary_single_draw",
+            "covariance_mode": covariance_mode,
+            "psnr_db": _summarize_metric(single_psnr),
+            "ssim": _summarize_metric(single_ssim),
+        }
+        regimes_pol["P03_ppav_class_proto_best_synth_oracle"] = {
+            "selection_mode": "target_selected_best_of_k_oracle_upper_bound",
+            "k_draws": int(synth_draws_per_target),
+            "covariance_mode": covariance_mode,
+            "psnr_db": _summarize_metric(best_synth_psnr),
+            "ssim": _summarize_metric(best_synth_ssim),
+        }
+
+        if evaluate_complete_stats and stats_decoder is not None:
+            elig_stat_maps = np.stack(
+                [
+                    _pack_stats_feature_map(
+                        class_means[int(y)],
+                        class_stds[int(y)],
+                        class_counts[int(y)],
+                        corr=class_corrs.get(int(y)) if use_cov else None,
+                        include_cov_channels=use_cov,
+                    )
+                    for y in elig_lbls.tolist()
+                ],
+                axis=0,
+            )
+            with torch.no_grad():
+                p03b_recon = stats_decoder(torch.from_numpy(elig_stat_maps).to(device))
+            regimes_pol["P03b_complete_stats_surrogate_decoder"] = {
+                "covariance_mode": covariance_mode,
+                "psnr_db": _summarize_metric(compute_psnr(p03b_recon, elig_rgb)),
+                "ssim": _summarize_metric(compute_ssim(p03b_recon, elig_rgb)),
+            }
+
+            dm_best_psnr = torch.zeros(len(elig_rgb), device=device)
+            dm_best_ssim = torch.zeros(len(elig_rgb), device=device)
+            dm_mean_psnr = torch.zeros(len(elig_rgb), device=device)
+            dm_mean_ssim = torch.zeros(len(elig_rgb), device=device)
+            for cls in eligible_classes:
+                tgt_pos = torch.where(elig_lbls == cls)[0]
+                if len(tgt_pos) == 0:
+                    continue
+                sh_pos = torch.where(shadow_lbls == cls)[0]
+                bsz = max(min(distmatch_batch_size, len(sh_pos)), 2) if len(sh_pos) >= 2 else 2
+                if len(sh_pos) >= bsz:
+                    init_batch = shadow_rgb_cpu[sh_pos[:bsz]].to(device)
+                else:
+                    init_batch = p03_mean_recon[tgt_pos[0] : tgt_pos[0] + 1].repeat(bsz, 1, 1, 1)
+                opt_batch = _whitebox_complete_stats_attack(
+                    client_net=client_net,
+                    init_batch_rgb=init_batch,
+                    target_mu=torch.from_numpy(class_means[cls]).to(device),
+                    target_var=torch.from_numpy(class_vars[cls]).to(device),
+                    mean=mean,
+                    std=std,
+                    target_corr=(
+                        torch.from_numpy(class_corrs[cls].astype(np.float32)).to(device)
+                        if (use_cov and cls in class_corrs)
+                        else None
+                    ),
+                    steps=distmatch_steps,
+                )
+                for idx_t in tgt_pos.tolist():
+                    tgt_rep = elig_rgb[idx_t : idx_t + 1].expand_as(opt_batch)
+                    psnrs = compute_psnr(opt_batch, tgt_rep)
+                    ssims = compute_ssim(opt_batch, tgt_rep)
+                    best_i = int(torch.argmax(psnrs).item())
+                    dm_best_psnr[idx_t] = psnrs[best_i]
+                    dm_best_ssim[idx_t] = ssims[best_i]
+                    dm_mean_psnr[idx_t] = psnrs.mean()
+                    dm_mean_ssim[idx_t] = ssims.mean()
+
+            regimes_pol["P03c_complete_stats_whitebox_distmatch_best_oracle"] = {
+                "selection_mode": "target_selected_best_in_batch_oracle_upper_bound",
+                "covariance_mode": covariance_mode,
+                "distmatch_steps": int(distmatch_steps),
+                "distmatch_batch_size": int(distmatch_batch_size),
+                "psnr_db": _summarize_metric(dm_best_psnr),
+                "ssim": _summarize_metric(dm_best_ssim),
+            }
+            regimes_pol["P03c_complete_stats_whitebox_distmatch_mean"] = {
+                "covariance_mode": covariance_mode,
+                "psnr_db": _summarize_metric(dm_mean_psnr),
+                "ssim": _summarize_metric(dm_mean_ssim),
+            }
+
+        # Class-matched MIA on the exact eligible member vs nonmember pairs (1:1 aligned!)
+        elig_pos_arr = np.asarray(elig_pos, dtype=np.int64)
+        mia_pol = _evaluate_membership_leakage(
+            member_acts=member_z_np[elig_pos_arr],
+            member_labels=member_lbls.numpy()[elig_pos_arr],
+            nonmember_acts=nonmember_z_np[elig_pos_arr],
+            nonmember_labels=nonmember_lbls.numpy()[elig_pos_arr],
+            class_means=class_means,
+            class_vars=class_vars,
+            class_counts=class_counts,
+            class_chols=class_chols if use_cov else None,
+            aux_means=aux_means,
+            aux_vars=aux_vars,
+            aux_chols=aux_chols if use_cov else None,
+            member_aux_losses=m_aux_losses[elig_pos_arr] if m_aux_losses is not None else None,
+            nonmember_aux_losses=nm_aux_losses[elig_pos_arr] if nm_aux_losses is not None else None,
+            member_aux_confs=m_aux_confs[elig_pos_arr] if m_aux_confs is not None else None,
+            nonmember_aux_confs=nm_aux_confs[elig_pos_arr] if nm_aux_confs is not None else None,
+        )
+
+        # Per-seed paired differences on identical eligible IDs
+        paired_diffs = {
+            "psnr_drop_ampere_to_ppav_mean_db": float(
+                torch.mean(p01_psnr_all[elig_idx_t] - p03_mean_psnr).item()
+            ),
+            "ssim_drop_ampere_to_ppav_mean": float(
+                torch.mean(p01_ssim_all[elig_idx_t] - p03_mean_ssim).item()
+            ),
+            "psnr_gap_ppav_mean_vs_label_decoder_db": float(
+                torch.mean(p03_mean_psnr - p00b_psnr_all[elig_idx_t]).item()
+            ),
+            "psnr_gap_ppav_single_draw_vs_label_decoder_db": float(
+                torch.mean(single_psnr - p00b_psnr_all[elig_idx_t]).item()
+            ),
+        }
+
+        policy_reports[pol_name] = {
+            "coverage": coverage,
+            "regimes_eligible_matched": regimes_pol,
+            "paired_differences_eligible": paired_diffs,
+            "membership_inference_eligible": mia_pol,
+        }
+
+    return {
+        "schema_version": "smc2027_v2_contributor_privacy_1.0",
+        "target_population": "contributing_training_members",
+        "dataset": bundle.dataset_name,
+        "seed": int(cfg.seed),
+        "dirichlet_alpha": float(cfg.dataset.dirichlet_alpha),
+        "backbone": cfg.model.backbone,
+        "cut_layer": int(cfg.model.cut_layer),
+        "bottleneck_channels": cfg.model.bottleneck_channels,
+        "crypto_scheme": crypto_scheme,
+        "covariance_mode": covariance_mode,
+        "covariance_shrinkage": float(covariance_shrinkage),
+        "activation_shape": list(split_model.activation_shape),
+        "attack_budget": {
+            "num_targets_per_class_requested": int(num_targets_per_class),
+            "decoder_epochs": int(decoder_epochs),
+            "whitebox_refine_steps": int(whitebox_refine_steps),
+            "distmatch_steps": int(distmatch_steps),
+            "synth_draws_per_target": int(synth_draws_per_target),
+        },
+        "population_summary": {
+            "num_member_targets": int(len(member_lbls)),
+            "num_nonmember_targets": int(len(nonmember_lbls)),
+            "num_shadow_images": int(len(shadow_imgs)),
+            "per_class_matched_counts": splits["per_class_matched_counts"],
+            "shortages": splits["shortages"],
+            "noncontributor_classes": splits["noncontributor_classes"],
+            "split_digests": splits["split_digests"],
+        },
+        "ckks_activation_l2_error": ckks_act_l2_err,
+        "policies": policy_reports,
     }
 
 

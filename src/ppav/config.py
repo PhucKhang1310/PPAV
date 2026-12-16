@@ -44,8 +44,8 @@ class AmpereConfig:
     server_lr: float = 0.01
     server_momentum: float = 0.9
     server_weight_decay: float = 5.0e-4
-    suppressed_class_fallback: str = "none"  # "none" | "aux_probs" | "aux_logits"
-    server_classifier_mode: str = "deep_tail"  # "deep_tail" | "gaussian_nb" | "linear_calib" | "lda" | "qda" | "mlp_calib" | "aux_kd_deep" | "aux_kd_linear"
+    suppressed_class_fallback: str = "none"  # "none" | "aux_probs" | "aux_logits" | "none+aux_probs"
+    server_classifier_mode: str = "deep_tail"  # "deep_tail" | "gaussian_nb" | "linear_calib" | "lda" | "qda" | "mlp_calib" | "aux_kd_deep" | "aux_kd_linear" | "fedcgs_global"
     aux_kd_alpha: float = 0.0  # Weight in [0, 1] for aux-head knowledge distillation loss
     aux_kd_temperature: float = 2.0  # Distillation temperature T > 0
     stat_reg_alpha: float = 0.1  # Shrinkage/regularization weight for LDA/QDA classifiers
@@ -81,7 +81,7 @@ class ShamirConfig:
 
 @dataclass
 class AggregationConfig:
-    method: str = "concat"  # "concat" | "class_proto" | "multi_proto" | "mixup"
+    method: str = "concat"  # "concat" | "class_proto" | "multi_proto" | "mixup" | "fedcgs_global" | "ccvr_full"
     max_activations_per_client: int | None = None
     concat_sampling: str = "per_client_random"  # "per_client_random" | "class_balanced"
     concat_total_budget: int | None = None
@@ -89,7 +89,7 @@ class AggregationConfig:
     alignment: str = "shared_anchors"  # "shared_anchors" | "fed_kmeans"
     fed_kmeans_rounds: int = 2
     estimate_variance: bool = True
-    covariance_mode: str = "diagonal"  # "diagonal" | "channel_shared"
+    covariance_mode: str = "diagonal"  # "diagonal" | "channel_shared" | "global_full" | "class_full"
     covariance_shrinkage: float = 0.05
     synthetic_samples_per_prototype: int = 20
     min_class_contributors: int = 1
@@ -137,7 +137,7 @@ class ExperimentConfig:
             raise ValueError("model.aux_pool_size must be >= 1")
         if not (0.0 <= self.dataset.val_fraction < 0.5):
             raise ValueError("dataset.val_fraction must be in [0.0, 0.5)")
-        if self.ampere.suppressed_class_fallback not in {"none", "aux_probs", "aux_logits"}:
+        if self.ampere.suppressed_class_fallback not in {"none", "aux_probs", "aux_logits", "none+aux_probs"}:
             raise ValueError(
                 f"Unsupported ampere.suppressed_class_fallback: {self.ampere.suppressed_class_fallback}"
             )
@@ -150,6 +150,7 @@ class ExperimentConfig:
             "mlp_calib",
             "aux_kd_deep",
             "aux_kd_linear",
+            "fedcgs_global",
         }
         if self.ampere.server_classifier_mode not in valid_clf_modes:
             raise ValueError(
@@ -173,8 +174,29 @@ class ExperimentConfig:
             )
         if self.crypto.scheme not in {"none", "paillier", "ckks", "secagg"}:
             raise ValueError(f"Unsupported crypto.scheme: {self.crypto.scheme}")
-        if self.aggregation.method not in {"concat", "class_proto", "multi_proto", "mixup"}:
+        if self.aggregation.method not in {
+            "concat",
+            "class_proto",
+            "multi_proto",
+            "mixup",
+            "fedcgs_global",
+            "ccvr_full",
+        }:
             raise ValueError(f"Unsupported aggregation.method: {self.aggregation.method}")
+        if self.training_mode == "ampere" and self.aggregation.method in {"fedcgs_global", "ccvr_full"}:
+            if self.crypto.scheme != "none":
+                raise ValueError(
+                    f"aggregation.method='{self.aggregation.method}' is a plaintext matched-feature "
+                    f"baseline and does not support crypto.scheme='{self.crypto.scheme}'."
+                )
+        if (
+            self.training_mode == "ampere"
+            and self.ampere.server_classifier_mode == "fedcgs_global"
+            and self.aggregation.method != "fedcgs_global"
+        ):
+            raise ValueError(
+                "ampere.server_classifier_mode='fedcgs_global' requires aggregation.method='fedcgs_global'."
+            )
         if self.aggregation.concat_sampling not in {"per_client_random", "class_balanced"}:
             raise ValueError(
                 f"Unsupported aggregation.concat_sampling: {self.aggregation.concat_sampling}"
@@ -184,7 +206,7 @@ class ExperimentConfig:
             and self.aggregation.concat_total_budget < 1
         ):
             raise ValueError("aggregation.concat_total_budget must be >= 1 when set")
-        if self.aggregation.covariance_mode not in {"diagonal", "channel_shared"}:
+        if self.aggregation.covariance_mode not in {"diagonal", "channel_shared", "global_full", "class_full"}:
             raise ValueError(
                 f"Unsupported aggregation.covariance_mode: {self.aggregation.covariance_mode}"
             )

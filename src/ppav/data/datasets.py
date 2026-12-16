@@ -12,6 +12,7 @@ backbones produce identical bottleneck activation geometry across all four visua
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,9 @@ class DatasetBundle:
     dataset_name: str = "cifar10"
     contributors_per_class: dict[int, int] = field(default_factory=dict)
     val_loader: DataLoader | None = None
+    client_extract_sample_ids: dict[str, list[int]] = field(default_factory=dict)
+    test_sample_ids: list[int] = field(default_factory=list)
+    split_digest: str = ""
 
     def __post_init__(self) -> None:
         if not self.contributors_per_class and self.partition_summary:
@@ -266,9 +270,15 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
         train_dataset_clean = Subset(full_clean, fixed_train_idx)
         test_dataset = Subset(full_clean, fixed_test_idx)
         labels = all_labels[fixed_train_idx]
+        orig_train_id_map: list[int] | None = [int(i) for i in fixed_train_idx]
+        resolved_test_ids: list[int] = [int(i) for i in fixed_test_idx]
 
     else:
         raise ValueError(f"Unsupported dataset.name: {cfg.name}")
+
+    if name != "eurosat":
+        orig_train_id_map = None
+        resolved_test_ids = list(range(len(test_dataset)))
 
     # Optional stratified held-out validation split carved from train set (test set stays untouched)
     val_loader: DataLoader | None = None
@@ -330,10 +340,15 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
 
     client_train_loaders: dict[str, DataLoader] = {}
     client_extract_loaders: dict[str, DataLoader] = {}
+    client_extract_sample_ids: dict[str, list[int]] = {}
 
     for cid, idx in enumerate(splits):
         client_id = f"uav_{cid}"
-        idx_list = idx.tolist()
+        idx_list = [int(i) for i in idx.tolist()]
+        if orig_train_id_map is not None:
+            client_extract_sample_ids[client_id] = [orig_train_id_map[i] for i in idx_list]
+        else:
+            client_extract_sample_ids[client_id] = list(idx_list)
         loader_gen = torch.Generator()
         loader_gen.manual_seed(seed * 1009 + cid)
         client_train_loaders[client_id] = DataLoader(
@@ -360,6 +375,20 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
         pin_memory=True,
     )
 
+    split_payload = json.dumps(
+        {
+            "dataset": name,
+            "num_classes": num_classes,
+            "mean": mean,
+            "std": std,
+            "client_extract_sample_ids": client_extract_sample_ids,
+            "test_sample_ids": resolved_test_ids,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    split_digest = hashlib.sha256(split_payload).hexdigest()
+
     return DatasetBundle(
         client_train_loaders=client_train_loaders,
         client_extract_loaders=client_extract_loaders,
@@ -369,6 +398,9 @@ def load_dataset_splits(cfg: DatasetConfig, seed: int = 42) -> DatasetBundle:
         dataset_name=name,
         contributors_per_class=contributors,
         val_loader=val_loader,
+        client_extract_sample_ids=client_extract_sample_ids,
+        test_sample_ids=resolved_test_ids,
+        split_digest=split_digest,
     )
 
 

@@ -115,3 +115,102 @@ def test_four_dataset_five_seed_suite_plan_and_budgets() -> None:
     assert {s.ckpt_key for s in eurosat_ckks} == {
         f"eurosat_dir0.5_n5_cut3_bn16_r10_s{s}" for s in seeds
     }
+
+
+def test_run_smc_v2_typed_config_resolution_and_validation(tmp_path: Path) -> None:
+    import importlib.util
+
+    mod_path = Path(__file__).resolve().parents[1] / "scripts" / "run_smc_v2.py"
+    spec = importlib.util.spec_from_file_location("run_smc_v2", mod_path)
+    assert spec is not None and spec.loader is not None
+    v2 = importlib.util.module_from_spec(spec)
+    sys.modules["run_smc_v2"] = v2
+    spec.loader.exec_module(v2)
+
+    archive = tmp_path / "archive"
+    (archive / "checkpoints").mkdir(parents=True)
+    for ck in [
+        "cifar10_dir0.5_n5_cut3_bn16_r10_s42.pt",
+        "gtsrb_dir0.5_n5_cut3_bn16_r10_s42.pt",
+        "cifar100_dir0.5_n5_cut3_bn16_r10_s42.pt",
+    ]:
+        (archive / "checkpoints" / ck).write_bytes(b"dummy")
+
+    base_cfgs = [
+        Path(__file__).resolve().parents[1] / "configs" / "base.yaml",
+        Path(__file__).resolve().parents[1] / "configs" / "paper_smc2027.yaml",
+    ]
+
+    # Strict dual policy row on GTSRB: must apply matrix draw count 30 AFTER policy_strict!
+    row_strict = {
+        "block": "policy",
+        "action": "new_run",
+        "dataset": "gtsrb",
+        "num_classes": "43",
+        "alpha": "0.5",
+        "seed": "42",
+        "arm": "strict_dual",
+        "tag": "V2_gtsrb_strict_dual",
+        "backend": "ckks",
+        "aggregation": "class_proto",
+        "server_head": "deep_tail",
+        "policy": "strict",
+        "eval_fallback": "none+aux_probs",
+        "ckks_packed": "yes",
+        "ckks_verify": "yes",
+        "covariance": "diagonal",
+        "synthetic_draws_per_class": "30",
+        "concat_rows": "",
+        "checkpoint": "gtsrb_dir0.5_n5_cut3_bn16_r10_s42.pt",
+        "archive_run": "",
+    }
+    v2.validate_matrix_row(row_strict, archive)
+    cfg_s = v2.build_config_for_row(
+        row_strict, base_configs=base_cfgs, archive_dir=archive, out_dir=tmp_path / "out"
+    )
+    assert cfg_s.dataset.name == "gtsrb"
+    assert cfg_s.dataset.num_classes == 43
+    assert cfg_s.aggregation.synthetic_samples_per_prototype == 30
+    assert cfg_s.aggregation.min_class_contributors == 3
+    assert cfg_s.aggregation.min_class_samples == 10
+    assert cfg_s.aggregation.max_client_class_share == pytest.approx(0.8)
+    assert cfg_s.ampere.suppressed_class_fallback == "none+aux_probs"
+    assert cfg_s.ampere.prediction_fusion_mode == "none"
+    assert cfg_s.aggregation.pack_classes is True
+    assert cfg_s.shamir.verify_aggregate is True
+
+    # Head-control linear Ampere row with 'na' policy/packing/covariance must resolve cleanly
+    row_lin = {
+        "block": "head_control",
+        "action": "new_run",
+        "dataset": "cifar100",
+        "num_classes": "100",
+        "alpha": "0.5",
+        "seed": "42",
+        "arm": "amp_sec_linear",
+        "tag": "V2_cifar100_amp_sec_linear",
+        "backend": "none",
+        "aggregation": "concat",
+        "server_head": "linear_calib",
+        "policy": "na",
+        "eval_fallback": "none",
+        "ckks_packed": "na",
+        "ckks_verify": "na",
+        "covariance": "na",
+        "synthetic_draws_per_class": "",
+        "concat_rows": "2000",
+        "checkpoint": "cifar100_dir0.5_n5_cut3_bn16_r10_s42.pt",
+        "archive_run": "",
+    }
+    v2.validate_matrix_row(row_lin, archive)
+    cfg_l = v2.build_config_for_row(
+        row_lin, base_configs=base_cfgs, archive_dir=archive, out_dir=tmp_path / "out"
+    )
+    assert cfg_l.ampere.server_classifier_mode == "linear_calib"
+    assert cfg_l.aggregation.concat_sampling == "class_balanced"
+    assert cfg_l.aggregation.concat_total_budget == 2000
+
+    # Reject unknown arm before GPU work
+    bad_row = dict(row_lin, arm="nonexistent_arm")
+    with pytest.raises(ValueError, match="Unknown matrix arm"):
+        v2.validate_matrix_row(bad_row, archive)
