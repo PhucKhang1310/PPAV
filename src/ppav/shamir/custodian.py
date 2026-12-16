@@ -204,7 +204,15 @@ class CustodianPolicy:
     min_contributors: int = 3
     require_attestations: bool = True
     allowed_methods: frozenset[str] = frozenset(
-        {"concat", "class_proto", "multi_proto", "mixup", "fed_kmeans_centroids"}
+        {
+            "concat",
+            "class_proto",
+            "multi_proto",
+            "mixup",
+            "fed_kmeans_centroids",
+            "fedcgs_global",
+            "ccvr_full",
+        }
     )
     min_class_contributors: int = 1
     min_class_samples: int = 1
