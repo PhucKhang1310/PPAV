@@ -1799,6 +1799,18 @@ def main() -> None:
         help="Skip B06 Paillier runs (useful to run fast GPU suites first).",
     )
     parser.add_argument(
+        "--skip-ckks",
+        action="store_true",
+        help="Skip CKKS runs (useful on Python 3.13 / offline GPU hosts without tenseal; still saves Phase 1 checkpoints for reuse).",
+    )
+    parser.add_argument(
+        "--only-datasets",
+        nargs="+",
+        default=None,
+        choices=["cifar10", "cifar100", "gtsrb", "eurosat"],
+        help="Optional dataset filter to split work across multiple GPU hosts.",
+    )
+    parser.add_argument(
         "--include-fedavg-noniid",
         action="store_true",
         help="Also run FedAvg on alpha=0.1 and IID in suite p2.",
@@ -1859,6 +1871,20 @@ def main() -> None:
         cov_shrinkage=args.cov_shrinkage,
     )
 
+    if args.skip_ckks:
+        plan = [spec for spec in plan if spec.crypto_cfg != "ckks"]
+
+    if args.only_datasets:
+        allowed_ds = set(args.only_datasets)
+
+        def _spec_dataset(spec: RunSpec) -> str:
+            for ov in spec.overrides:
+                if ov.startswith("dataset.name="):
+                    return ov.split("=", 1)[1].strip().lower()
+            return "cifar10"
+
+        plan = [spec for spec in plan if _spec_dataset(spec) in allowed_ds]
+
     unique_ckpts = {r.ckpt_key for r in plan if r.ckpt_key is not None}
     print("=" * 78)
     print(f"PPAV IEEE SMC 2027 SUITE | suites={args.suites} | seeds={args.seeds}")
@@ -1915,22 +1941,23 @@ def main() -> None:
     # Priority 4 / R6 / F1 / T04-T05 / T11 / EuroSAT: Privacy & Feature Inversion
     # ------------------------------------------------------------------
     privacy_modes: list[tuple[str, str, int, list[int], int, str]] = []
-    if "p4" in args.suites:
-        privacy_modes.append(("single", "cifar10", 10, [args.seeds[0]], args.privacy_refine_steps, "diagonal"))
-    if "r6_privacy_multi" in args.suites:
-        privacy_modes.append(("multi", "cifar10", 10, list(args.seeds), args.privacy_refine_steps, "diagonal"))
-    if "f1_privacy_whitebox" in args.suites:
-        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("whitebox", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
-    if "t1_privacy_complete" in args.suites:
-        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("complete_diag", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
-    if "t2_privacy_cov" in args.suites:
-        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("complete_cov", "cifar10", 10, list(args.seeds), wb_steps, "channel_shared"))
-    if "privacy_eurosat" in args.suites:
-        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("eurosat_diag", "eurosat", 10, list(args.seeds), wb_steps, "diagonal"))
+    if not args.skip_ckks:
+        if "p4" in args.suites:
+            privacy_modes.append(("single", "cifar10", 10, [args.seeds[0]], args.privacy_refine_steps, "diagonal"))
+        if "r6_privacy_multi" in args.suites:
+            privacy_modes.append(("multi", "cifar10", 10, list(args.seeds), args.privacy_refine_steps, "diagonal"))
+        if "f1_privacy_whitebox" in args.suites:
+            wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+            privacy_modes.append(("whitebox", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
+        if "t1_privacy_complete" in args.suites:
+            wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+            privacy_modes.append(("complete_diag", "cifar10", 10, list(args.seeds), wb_steps, "diagonal"))
+        if "t2_privacy_cov" in args.suites:
+            wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+            privacy_modes.append(("complete_cov", "cifar10", 10, list(args.seeds), wb_steps, "channel_shared"))
+        if "privacy_eurosat" in args.suites:
+            wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+            privacy_modes.append(("eurosat_diag", "eurosat", 10, list(args.seeds), wb_steps, "diagonal"))
 
     for mode_name, priv_ds, priv_ncls, priv_seeds, refine_steps, cov_mode in privacy_modes:
         per_seed_reports: list[dict[str, Any]] = []
