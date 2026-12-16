@@ -78,9 +78,14 @@ def reconstruct_channel_correlation(
     mean_outer = (mean_2d @ mean_2d.T) / float(spatial_size)
     cov_mat = 0.5 * ((t_mat - mean_outer) + (t_mat - mean_outer).T)
 
+    # Under Sigma_{c,p} = D_{c,p} R_c D_{c,p}, E[Cov(a,b)] = ((1/P) sum_p std_{a,p} std_{b,p}) R_c^{a,b}.
+    # Normalizing by the exact spatial std inner product avoids Cauchy-Schwarz attenuation bias.
+    pos_var = np.maximum(sec_2d - mean_2d * mean_2d, eps)
+    pos_std = np.sqrt(pos_var)
+    std_inner = (pos_std @ pos_std.T) / float(spatial_size)
     diag_var = np.maximum(np.diag(cov_mat), eps)
-    inv_std = 1.0 / np.sqrt(diag_var)
-    corr = cov_mat * np.outer(inv_std, inv_std)
+    safe_floor = 0.1 * np.sqrt(np.outer(diag_var, diag_var)) + eps
+    corr = cov_mat / np.maximum(std_inner, safe_floor)
     corr = np.clip(corr, -1.0, 1.0)
     np.fill_diagonal(corr, 1.0)
 
