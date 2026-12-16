@@ -278,7 +278,7 @@ def test_cross_class_packing_with_ckks() -> None:
     crypto = build_crypto_backend(
         CryptoConfig(
             scheme="ckks",
-            ckks_poly_modulus_degree=4096,
+            ckks_poly_modulus_degree=8192,
             ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
             ckks_global_scale_bits=40,
         )
@@ -481,7 +481,7 @@ def test_real_ckks_packed_suppression_zeros_suppressed_slot() -> None:
     crypto = build_crypto_backend(
         CryptoConfig(
             scheme="ckks",
-            ckks_poly_modulus_degree=4096,
+            ckks_poly_modulus_degree=8192,
             ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
             ckks_global_scale_bits=40,
         )

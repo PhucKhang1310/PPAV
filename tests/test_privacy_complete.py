@@ -74,9 +74,9 @@ def test_complete_stats_privacy_eval_and_disambiguated_mia(tmp_path: Path, cov_m
         ampere=AmpereConfig(client_rounds=1, client_local_epochs=1, server_epochs=1, server_batch_size=8),
         crypto=CryptoConfig(
             scheme="ckks",
-            ckks_poly_modulus_degree=4096,
-            ckks_coeff_mod_bit_sizes=[38, 25, 25, 38],
-            ckks_global_scale_bits=25,
+            ckks_poly_modulus_degree=8192,
+            ckks_coeff_mod_bit_sizes=[60, 40, 40, 60],
+            ckks_global_scale_bits=40,
         ),
         shamir=ShamirConfig(enabled=True, num_custodians=3, threshold=2, min_contributors=3),
         aggregation=AggregationConfig(
