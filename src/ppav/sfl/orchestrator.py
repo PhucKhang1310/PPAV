@@ -8,6 +8,7 @@ import datetime
 from pathlib import Path
 import queue
 import random
+import secrets
 import time
 from typing import Any
 
@@ -15,6 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from ppav.aggregation.concat import ConcatAggregator, compute_balanced_client_quotas
 from ppav.aggregation.multi_proto import MultiProtoAggregator, initialize_shared_anchors
 from ppav.aggregation.registry import build_aggregator
 from ppav.config import ExperimentConfig
@@ -26,6 +28,7 @@ from ppav.shamir.custodian import DecryptionGate
 
 from .aggregator_server import AggregationServer, fedavg_state_dicts
 from .client import UAVClient
+from .stat_classifier import GaussianStatsClassifier, SyntheticLinearClassifier
 from .training_server import TrainingServer
 
 
@@ -205,6 +208,24 @@ class AmpereSFLOrchestrator:
             synthetic_samples_per_prototype=self.cfg.aggregation.synthetic_samples_per_prototype,
             min_contributors=self.cfg.shamir.min_contributors,
             min_class_contributors=self.cfg.aggregation.min_class_contributors,
+            min_class_samples=self.cfg.aggregation.min_class_samples,
+            max_client_class_share=self.cfg.aggregation.max_client_class_share,
+            verify_aggregate_enabled=(
+                self.cfg.shamir.verify_aggregate if self.cfg.training_mode == "ampere" else False
+            ),
+            covariance_mode=(
+                self.cfg.aggregation.covariance_mode
+                if self.cfg.training_mode == "ampere"
+                else "diagonal"
+            ),
+            covariance_shrinkage=self.cfg.aggregation.covariance_shrinkage,
+            concat_sampling=self.cfg.aggregation.concat_sampling,
+            concat_total_budget=self.cfg.aggregation.concat_total_budget,
+            server_classifier_mode=(
+                self.cfg.ampere.server_classifier_mode
+                if self.cfg.training_mode == "ampere"
+                else "deep_tail"
+            ),
             pack_classes=(
                 self.cfg.aggregation.pack_classes if self.cfg.training_mode == "ampere" else False
             ),
@@ -306,18 +327,24 @@ class AmpereSFLOrchestrator:
         split_model = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
 
         client_ids = list(bundle.client_train_loaders.keys())
+        t_keygen = time.perf_counter()
         client_auth_keys = DecryptionGate.generate_client_auth_keys(client_ids)
 
         # Cryptographic setup: distribute private key via Shamir's Secret Sharing
         crypto = build_crypto_backend(self.cfg.crypto)
         pub_ctx, secret_material = crypto.keygen()
+        base_session_id = f"ppav_{self.cfg.seed}_{secrets.token_hex(6)}"
         pub_ctx.metadata["client_ids"] = list(client_ids)
+        pub_ctx.metadata["session_id"] = f"{base_session_id}_final"
+        pub_ctx.metadata["release_scope"] = f"{base_session_id}_scope_final"
         decryption_gate = build_decryption_gate(
             secret=secret_material,
             pub_ctx=pub_ctx,
             shamir_cfg=self.cfg.shamir,
             client_auth_keys=client_auth_keys,
+            agg_cfg=self.cfg.aggregation,
         )
+        phase2_keygen_sec = time.perf_counter() - t_keygen
         # Drop direct secret reference when Shamir threshold gate is active
         direct_secret = None if decryption_gate is not None else secret_material
 
@@ -356,6 +383,7 @@ class AmpereSFLOrchestrator:
             activation_shape=list(split_model.activation_shape),
             activation_dim=split_model.activation_dim,
         )
+        telemetry.phase2_keygen_sec = phase2_keygen_sec
 
         # ------------------------------------------------------------------
         # PHASE 1: Ampere Decoupled Client Local Training + FedAvg Sync
@@ -503,23 +531,41 @@ class AmpereSFLOrchestrator:
         }
         telemetry.phase2_extract_sec = time.perf_counter() - t_extract
 
-        # Optional shared alignment state for Method 3 (multi_proto)
+        # Optional shared alignment state for Method 3 (multi_proto) or balanced concat quotas
         shared_state: dict[str, Any] | None = None
-        if isinstance(aggregator, MultiProtoAggregator):
+        if (
+            isinstance(aggregator, ConcatAggregator)
+            and self.cfg.aggregation.concat_sampling == "class_balanced"
+            and self.cfg.aggregation.concat_total_budget is not None
+        ):
+            quotas = compute_balanced_client_quotas(
+                client_labels={cid: pair[1] for cid, pair in client_raw_activations.items()},
+                num_classes=bundle.num_classes,
+                total_budget=self.cfg.aggregation.concat_total_budget,
+            )
+            shared_state = {
+                "concat_class_quotas": quotas,
+                "session_id": f"{base_session_id}_final",
+            }
+        elif isinstance(aggregator, MultiProtoAggregator):
             anchors = initialize_shared_anchors(
                 num_classes=bundle.num_classes,
                 prototypes_per_class=self.cfg.aggregation.prototypes_per_class,
                 act_shape=split_model.activation_shape,
                 seed=self.cfg.seed,
             )
-            shared_state = {"anchors": anchors}
+            shared_state = {"anchors": anchors, "session_id": f"{base_session_id}_final"}
 
             if self.cfg.aggregation.alignment == "fed_kmeans":
                 current_refs = anchors
                 for km_rnd in range(1, self.cfg.aggregation.fed_kmeans_rounds + 1):
+                    km_sess = f"{base_session_id}_km{km_rnd}"
+                    pub_ctx.metadata["session_id"] = km_sess
+                    pub_ctx.metadata["release_scope"] = f"{base_session_id}_scope_km{km_rnd}"
                     km_state = {
                         "anchors": anchors,
                         "centroids_only": True,
+                        "session_id": km_sess,
                     }
                     if km_rnd > 1:
                         km_state["centroids"] = current_refs
@@ -551,6 +597,7 @@ class AmpereSFLOrchestrator:
                         gate=decryption_gate,
                         manifest=km_agg.manifest,
                         direct_secret=direct_secret,
+                        verify_aggregate_fn=km_agg.verify_aggregate_fn,
                     )
                     telemetry.phase2_decrypt_sec += time.perf_counter() - t_d
                     current_refs = aggregator.extract_centroids_dict(km_dec, km_agg, current_refs)
@@ -558,7 +605,13 @@ class AmpereSFLOrchestrator:
                         f"  FedKMeans alignment round {km_rnd}/{self.cfg.aggregation.fed_kmeans_rounds} complete"
                     )
 
-                shared_state = {"anchors": anchors, "centroids": current_refs}
+                pub_ctx.metadata["session_id"] = f"{base_session_id}_final"
+                pub_ctx.metadata["release_scope"] = f"{base_session_id}_scope_final"
+                shared_state = {
+                    "anchors": anchors,
+                    "centroids": current_refs,
+                    "session_id": f"{base_session_id}_final",
+                }
 
         # Final encrypted upload -> homomorphic aggregation -> Shamir threshold decryption
         print(
@@ -601,12 +654,24 @@ class AmpereSFLOrchestrator:
             gate=decryption_gate,
             manifest=encrypted_aggregate.manifest,
             direct_secret=direct_secret,
+            verify_aggregate_fn=encrypted_aggregate.verify_aggregate_fn,
         )
         server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
         telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
+        if decryption_gate is not None:
+            telemetry.phase2_custodian_verify_sec = float(decryption_gate.total_verify_sec)
+            telemetry.phase2_key_reconstruct_sec = float(decryption_gate.total_reconstruct_sec)
         telemetry.aggregation_stats = dict(server_dataset.stats)
+        telemetry.phase2_cov_estimate_sec = float(
+            server_dataset.stats.get("cov_total_est_sec", 0.0)
+        )
+        telemetry.phase2_cov_upload_bytes = int(server_dataset.stats.get("cov_upload_bytes", 0))
         if "classes_per_ciphertext" in server_dataset.stats:
             telemetry.classes_per_ciphertext = int(server_dataset.stats["classes_per_ciphertext"])
+        if "cov_classes_per_ciphertext" in server_dataset.stats:
+            telemetry.cov_classes_per_ciphertext = int(
+                server_dataset.stats["cov_classes_per_ciphertext"]
+            )
         if "packed_classes" in server_dataset.stats:
             telemetry.pack_classes = bool(server_dataset.stats["packed_classes"])
         if "suppressed_classes" in server_dataset.stats:
@@ -629,16 +694,40 @@ class AmpereSFLOrchestrator:
         )
 
         # ------------------------------------------------------------------
-        # PHASE 3: Plaintext Server-Side Training on GPU & End-to-End Eval
+        # PHASE 3: Plaintext Server-Side Training (or Statistical Classifier) & Eval
         # ------------------------------------------------------------------
+        clf_mode = self.cfg.ampere.server_classifier_mode
         t_p3 = time.perf_counter()
-        dp_ids = self.gpu_ids if (self.cfg.use_data_parallel and len(self.gpu_ids) > 1) else None
-        train_server.train_on_activations(
-            server_dataset, self.cfg.ampere, self.device, gpu_ids=dp_ids
-        )
+        if clf_mode == "deep_tail":
+            dp_ids = self.gpu_ids if (self.cfg.use_data_parallel and len(self.gpu_ids) > 1) else None
+            train_server.train_on_activations(
+                server_dataset, self.cfg.ampere, self.device, gpu_ids=dp_ids
+            )
+            active_server = train_server
+        elif clf_mode == "gaussian_nb":
+            if server_dataset.class_statistics is None:
+                raise ValueError(
+                    "ampere.server_classifier_mode='gaussian_nb' requires class_proto statistics."
+                )
+            stat_clf = GaussianStatsClassifier(
+                class_statistics=server_dataset.class_statistics,
+                num_classes=bundle.num_classes,
+            ).to(self.device)
+            active_server = TrainingServer(server_net=stat_clf, num_classes=bundle.num_classes)
+        elif clf_mode == "linear_calib":
+            lin_clf = SyntheticLinearClassifier(
+                act_dim=split_model.activation_dim,
+                num_classes=bundle.num_classes,
+            )
+            active_server = TrainingServer(server_net=lin_clf, num_classes=bundle.num_classes)
+            active_server.train_on_activations(
+                server_dataset, self.cfg.ampere, self.device, gpu_ids=None
+            )
+        else:
+            raise ValueError(f"Unsupported server_classifier_mode: {clf_mode}")
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
 
-        eval_res = train_server.evaluate_end_to_end(
+        eval_res = active_server.evaluate_end_to_end(
             split_model.client_net,
             bundle.test_loader,
             self.device,

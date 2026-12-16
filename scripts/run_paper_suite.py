@@ -94,6 +94,7 @@ def build_experiment_plan(
     include_fedavg_noniid: bool,
     cifar100_rounds: int,
     cifar100_pilot: bool,
+    cov_shrinkage: float = 0.05,
 ) -> list[RunSpec]:
     plan: list[RunSpec] = []
 
@@ -649,6 +650,367 @@ def build_experiment_plan(
                 )
             )
 
+    # ------------------------------------------------------------------
+    # Tier 1: Matched-Budget Ampere & Statistical Classifier Baselines (T01-T03)
+    # ------------------------------------------------------------------
+    if "t1_baselines" in suites:
+        for seed in seeds:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            ck100 = f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}"
+            # T01: Matched server workload (510 balanced real activations = 51/class)
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T01_ampere_balanced_510",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=[
+                        "aggregation.concat_sampling=class_balanced",
+                        "aggregation.concat_total_budget=510",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # T02: Communication-matched Ampere (2,427 FP32 activations ~= 9.48 MiB Packed CKKS)
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T02_ampere_comm_matched_ckks",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=[
+                        "aggregation.concat_sampling=class_balanced",
+                        "aggregation.concat_total_budget=2427",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # T02b: Communication-matched Ampere vs SecAgg (200 FP32 activations ~= 0.78 MiB)
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T02b_ampere_comm_matched_secagg",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=[
+                        "aggregation.concat_sampling=class_balanced",
+                        "aggregation.concat_total_budget=200",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # T03: Statistical classifier baselines (Gaussian NB + Linear Calibration) on CIFAR-10
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T03_cifar10_stat_gaussian_nb",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.server_classifier_mode=gaussian_nb",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T03b_cifar10_stat_linear_calib",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.server_classifier_mode=linear_calib",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            # T03 on CIFAR-100
+            c100_ov = [
+                "dataset.name=cifar100",
+                "dataset.num_classes=100",
+                f"ampere.client_rounds={cifar100_rounds}",
+                "aggregation.pack_classes=true",
+                "aggregation.synthetic_samples_per_prototype=20",
+            ]
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T03_cifar100_stat_gaussian_nb",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=c100_ov + ["ampere.server_classifier_mode=gaussian_nb"],
+                    ckpt_key=ck100,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t1_baselines",
+                    tag="T03b_cifar100_stat_linear_calib",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=c100_ov + ["ampere.server_classifier_mode=linear_calib"],
+                    ckpt_key=ck100,
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Tier 1: Custodian Verification Ablation & Strict Policy Control (T06)
+    # ------------------------------------------------------------------
+    if "t1_verify_ablation" in suites:
+        for seed in seeds:
+            ck10 = f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}"
+            plan.append(
+                RunSpec(
+                    suite="t1_verify_ablation",
+                    tag="T06_ablation_packed_verify_on",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "shamir.verify_aggregate=true",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t1_verify_ablation",
+                    tag="T06_ablation_packed_verify_off",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "shamir.verify_aggregate=false",
+                    ],
+                    ckpt_key=ck10,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t1_verify_ablation",
+                    tag="T06_alpha0.1_strict_k3_n10_rho08_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.min_class_samples=10",
+                        "aggregation.max_client_class_share=0.8",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Tier 2a: Seed-42 Shrinkage Sweep (lambda in {0.0, 0.05, 0.1})
+    # Note: Run scripts/select_cov_shrinkage.py first for leak-free val selection.
+    # ------------------------------------------------------------------
+    if "t2_cov_shrinkage" in suites:
+        s42 = seeds[0]
+        for lam in (0.0, 0.05, 0.1):
+            lam_tag = str(lam).replace(".", "p")
+            plan.append(
+                RunSpec(
+                    suite="t2_cov_shrinkage",
+                    tag=f"T08_shrink_cifar10_lam{lam_tag}",
+                    seed=s42,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={lam}",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=f"cifar10_dir0.5_n5_cut3_bn16_r10_s{s42}",
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t2_cov_shrinkage",
+                    tag=f"T09_shrink_cifar100_lam{lam_tag}",
+                    seed=s42,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.name=cifar100",
+                        "dataset.num_classes=100",
+                        f"ampere.client_rounds={cifar100_rounds}",
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={lam}",
+                        "aggregation.synthetic_samples_per_prototype=20",
+                    ],
+                    ckpt_key=f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{s42}",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Tier 2b: Shared Channel Covariance (T08, T09, T10)
+    # ------------------------------------------------------------------
+    if "t2_covariance" in suites:
+        for seed in seeds:
+            # T08: CIFAR-10 dir0.5 channel covariance
+            plan.append(
+                RunSpec(
+                    suite="t2_covariance",
+                    tag="T08_cifar10_channel_cov",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=f"cifar10_dir0.5_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+            # T09: CIFAR-100 dir0.5 channel covariance (synth=20 matched to R1 + synth=200)
+            c100_cov_base = [
+                "dataset.name=cifar100",
+                "dataset.num_classes=100",
+                f"ampere.client_rounds={cifar100_rounds}",
+                "aggregation.pack_classes=true",
+                "aggregation.covariance_mode=channel_shared",
+                f"aggregation.covariance_shrinkage={cov_shrinkage}",
+            ]
+            plan.append(
+                RunSpec(
+                    suite="t2_covariance",
+                    tag="T09_cifar100_channel_cov",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=c100_cov_base + ["aggregation.synthetic_samples_per_prototype=20"],
+                    ckpt_key=f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}",
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t2_covariance",
+                    tag="T09b_cifar100_channel_cov_synth200",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=c100_cov_base + ["aggregation.synthetic_samples_per_prototype=200"],
+                    ckpt_key=f"cifar100_dir0.5_n5_cut3_bn16_r{cifar100_rounds}_s{seed}",
+                )
+            )
+            # T10: Severe non-IID (alpha=0.1) channel covariance (permissive control + strict fallback)
+            plan.append(
+                RunSpec(
+                    suite="t2_covariance",
+                    tag="T10_alpha0.1_channel_cov",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t2_covariance",
+                    tag="T10b_alpha0.1_channel_cov_strict_fallback",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=[
+                        "dataset.partition=dirichlet",
+                        "dataset.dirichlet_alpha=0.1",
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                        "aggregation.min_class_contributors=3",
+                        "aggregation.min_class_samples=10",
+                        "aggregation.max_client_class_share=0.8",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                        "ampere.suppressed_class_fallback=aux_probs",
+                    ],
+                    ckpt_key=f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Tier 3 (OPTIONAL & SEPARATE): MobileNetV2 Backbone Generalization (T12-T13)
+    # ------------------------------------------------------------------
+    if "t3_mobilenet" in suites:
+        for seed in seeds:
+            ck_mb = f"cifar10_dir0.5_n5_mobilenetv2_cut3_bn16_r10_s{seed}"
+            mb_base = ["model.backbone=mobilenet_v2", "model.cut_layer=3", "model.bottleneck_channels=16"]
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T13_mobilenetv2_ppav_ckks_packed",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=mb_base
+                    + [
+                        "aggregation.pack_classes=true",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=ck_mb,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T13b_mobilenetv2_ppav_ckks_channel_cov",
+                    seed=seed,
+                    crypto_cfg="ckks",
+                    agg_cfg="class_proto",
+                    overrides=mb_base
+                    + [
+                        "aggregation.pack_classes=true",
+                        "aggregation.covariance_mode=channel_shared",
+                        f"aggregation.covariance_shrinkage={cov_shrinkage}",
+                        "aggregation.synthetic_samples_per_prototype=50",
+                    ],
+                    ckpt_key=ck_mb,
+                )
+            )
+            plan.append(
+                RunSpec(
+                    suite="t3_mobilenet",
+                    tag="T12_mobilenetv2_ampere_plain",
+                    seed=seed,
+                    crypto_cfg="none",
+                    agg_cfg="concat",
+                    overrides=mb_base + ["aggregation.max_activations_per_client=null"],
+                    ckpt_key=ck_mb,
+                )
+            )
+
     return plan
 
 
@@ -677,8 +1039,21 @@ def main() -> None:
             "f1_ampere_fresh",
             "f2_packed_strict",
             "f1_privacy_whitebox",
+            "t1_baselines",
+            "t1_verify_ablation",
+            "t1_privacy_complete",
+            "t2_cov_shrinkage",
+            "t2_covariance",
+            "t2_privacy_cov",
+            "t3_mobilenet",
         ],
-        help="Experiment suites to run (default: original p1..p4 + e1, e2; add r1..r6 for follow-ups).",
+        help="Experiment suites to run (t3_mobilenet is optional and separate from core tiers).",
+    )
+    parser.add_argument(
+        "--cov-shrinkage",
+        type=float,
+        default=0.05,
+        help="Channel covariance shrinkage lambda for t2_covariance & t2_privacy_cov (default: 0.05).",
     )
     parser.add_argument(
         "--base-configs",
@@ -767,6 +1142,7 @@ def main() -> None:
         include_fedavg_noniid=args.include_fedavg_noniid,
         cifar100_rounds=args.cifar100_rounds,
         cifar100_pilot=args.cifar100_pilot,
+        cov_shrinkage=args.cov_shrinkage,
     )
 
     unique_ckpts = {r.ckpt_key for r in plan if r.ckpt_key is not None}
@@ -822,18 +1198,24 @@ def main() -> None:
                 raise
 
     # ------------------------------------------------------------------
-    # Priority 4 / R6 / F1: Privacy & Feature Inversion Evaluation (P01-P04 + MIA)
+    # Priority 4 / R6 / F1 / T04-T05 / T11: Privacy & Feature Inversion Evaluation
     # ------------------------------------------------------------------
-    privacy_modes: list[tuple[str, list[int], int]] = []
+    privacy_modes: list[tuple[str, list[int], int, str]] = []
     if "p4" in args.suites:
-        privacy_modes.append(("single", [args.seeds[0]], args.privacy_refine_steps))
+        privacy_modes.append(("single", [args.seeds[0]], args.privacy_refine_steps, "diagonal"))
     if "r6_privacy_multi" in args.suites:
-        privacy_modes.append(("multi", list(args.seeds), args.privacy_refine_steps))
+        privacy_modes.append(("multi", list(args.seeds), args.privacy_refine_steps, "diagonal"))
     if "f1_privacy_whitebox" in args.suites:
         wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
-        privacy_modes.append(("whitebox", list(args.seeds), wb_steps))
+        privacy_modes.append(("whitebox", list(args.seeds), wb_steps, "diagonal"))
+    if "t1_privacy_complete" in args.suites:
+        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+        privacy_modes.append(("complete_diag", list(args.seeds), wb_steps, "diagonal"))
+    if "t2_privacy_cov" in args.suites:
+        wb_steps = args.privacy_refine_steps if args.privacy_refine_steps > 0 else 50
+        privacy_modes.append(("complete_cov", list(args.seeds), wb_steps, "channel_shared"))
 
-    for mode_name, priv_seeds, refine_steps in privacy_modes:
+    for mode_name, priv_seeds, refine_steps, cov_mode in privacy_modes:
         per_seed_reports: list[dict[str, Any]] = []
         for priv_seed in priv_seeds:
             if mode_name == "single":
@@ -842,6 +1224,12 @@ def main() -> None:
             elif mode_name == "whitebox":
                 priv_json = out_dir / f"privacy_eval_whitebox_s{priv_seed}.json"
                 priv_fig = out_dir / f"privacy_reconstructions_whitebox_s{priv_seed}.png"
+            elif mode_name == "complete_diag":
+                priv_json = out_dir / f"privacy_eval_complete_diag_s{priv_seed}.json"
+                priv_fig = out_dir / f"privacy_reconstructions_complete_diag_s{priv_seed}.png"
+            elif mode_name == "complete_cov":
+                priv_json = out_dir / f"privacy_eval_complete_cov_s{priv_seed}.json"
+                priv_fig = out_dir / f"privacy_reconstructions_complete_cov_s{priv_seed}.png"
             else:
                 priv_json = out_dir / f"privacy_eval_s{priv_seed}.json"
                 priv_fig = out_dir / f"privacy_reconstructions_s{priv_seed}.png"
@@ -850,7 +1238,7 @@ def main() -> None:
             if args.dry_run:
                 print(
                     f"[P4-{mode_name}] Would run privacy evaluation (seed={priv_seed}, "
-                    f"refine_steps={refine_steps}) using {p1_ckpt} -> {priv_json}"
+                    f"cov={cov_mode}, refine_steps={refine_steps}) using {p1_ckpt} -> {priv_json}"
                 )
                 continue
             if not args.no_resume and priv_json.exists():
@@ -880,6 +1268,9 @@ def main() -> None:
                 decoder_epochs=args.privacy_decoder_epochs,
                 whitebox_refine_steps=refine_steps,
                 save_visual_path=priv_fig,
+                covariance_mode=cov_mode,
+                covariance_shrinkage=args.cov_shrinkage,
+                evaluate_complete_stats=True,
             )
             report["seed"] = priv_seed
             priv_json.parent.mkdir(parents=True, exist_ok=True)
@@ -888,7 +1279,7 @@ def main() -> None:
             per_seed_reports.append(report)
             print(f"[P4-{mode_name}] Saved privacy evaluation report to {priv_json}")
 
-        if mode_name in {"multi", "whitebox"} and not args.dry_run and per_seed_reports:
+        if mode_name in {"multi", "whitebox", "complete_diag", "complete_cov"} and not args.dry_run and per_seed_reports:
             import numpy as _np
 
             agg_regimes: dict[str, Any] = {}
@@ -904,31 +1295,35 @@ def main() -> None:
                 }
             mia_summary: dict[str, Any] = {}
             if all("membership_inference_audit" in r for r in per_seed_reports):
-                indiv_aucs = [
-                    r["membership_inference_audit"]["individual_activation_mia_auc"]
-                    for r in per_seed_reports
-                ]
-                ppav_aucs = [
-                    r["membership_inference_audit"]["ppav_class_mean_mia_auc"]
-                    for r in per_seed_reports
-                ]
                 ddof = 1 if len(per_seed_reports) > 1 else 0
-                mia_summary = {
-                    "individual_activation_mia_auc_mean": float(_np.mean(indiv_aucs)),
-                    "individual_activation_mia_auc_sd": float(_np.std(indiv_aucs, ddof=ddof)),
-                    "ppav_class_mean_mia_auc_mean": float(_np.mean(ppav_aucs)),
-                    "ppav_class_mean_mia_auc_sd": float(_np.std(ppav_aucs, ddof=ddof)),
-                }
-            multi_name = (
-                "privacy_eval_whitebox_multiseed.json"
-                if mode_name == "whitebox"
-                else "privacy_eval_multiseed.json"
-            )
-            multi_path = out_dir / multi_name
+                mia_keys = [
+                    k
+                    for k, v in per_seed_reports[0]["membership_inference_audit"].items()
+                    if isinstance(v, (int, float)) and k.endswith("_auc")
+                ]
+                for mk in mia_keys:
+                    vals = [
+                        float(r["membership_inference_audit"][mk])
+                        for r in per_seed_reports
+                        if mk in r["membership_inference_audit"]
+                    ]
+                    if vals:
+                        mia_summary[f"{mk}_mean"] = float(_np.mean(vals))
+                        mia_summary[f"{mk}_sd"] = float(_np.std(vals, ddof=ddof))
+
+            multi_name_map = {
+                "whitebox": "privacy_eval_whitebox_multiseed.json",
+                "complete_diag": "privacy_eval_complete_diag_multiseed.json",
+                "complete_cov": "privacy_eval_complete_cov_multiseed.json",
+                "multi": "privacy_eval_multiseed.json",
+            }
+            multi_path = out_dir / multi_name_map[mode_name]
             with multi_path.open("w", encoding="utf-8") as fh:
                 json.dump(
                     {
                         "mode": mode_name,
+                        "covariance_mode": cov_mode,
+                        "covariance_shrinkage": args.cov_shrinkage,
                         "whitebox_refine_steps": refine_steps,
                         "seeds": priv_seeds,
                         "regimes": agg_regimes,

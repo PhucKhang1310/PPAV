@@ -2,27 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from ppav.crypto.base import ActivationCryptoBackend, EncryptedVector, PublicContext
+from ppav.crypto.base import (
+    ActivationCryptoBackend,
+    EncryptedVector,
+    PublicContext,
+    compute_vectors_digest,
+)
 from ppav.shamir.custodian import (
     AggregationManifest,
     ContributorAttestation,
+    canonical_class_counts_digest,
+    compute_approval_digest,
     create_attestation,
 )
-
-
-def compute_vectors_digest(vectors: Sequence[EncryptedVector]) -> str:
-    """Compute a combined SHA-256 digest over a sequence of EncryptedVectors."""
-    hasher = hashlib.sha256()
-    for vec in vectors:
-        hasher.update(vec.digest.encode("utf-8"))
-    return hasher.hexdigest()
 
 
 @dataclass
@@ -47,6 +45,7 @@ class EncryptedAggregate:
     metadata: dict[str, Any]
     manifest: AggregationManifest
     total_bytes: int
+    verify_aggregate_fn: Callable[[], str] | None = None
 
 
 @dataclass
@@ -57,6 +56,7 @@ class DecryptedTrainingSet:
     hard_labels: np.ndarray | None = None  # shape: (N,), int64
     soft_labels: np.ndarray | None = None  # shape: (N, num_classes), float32
     stats: dict[str, Any] = field(default_factory=dict)
+    class_statistics: dict[str, Any] | None = None
 
 
 class ActivationAggregator(ABC):
@@ -102,9 +102,20 @@ class ActivationAggregator(ABC):
         client_id: str,
         vectors: Sequence[EncryptedVector],
         auth_key: bytes,
+        session_id: str = "",
+        class_counts: Mapping[int, int] | None = None,
     ) -> ContributorAttestation:
         digest = compute_vectors_digest(vectors)
-        return create_attestation(client_id, digest, auth_key)
+        meta_digest = (
+            canonical_class_counts_digest(class_counts) if class_counts is not None else ""
+        )
+        return create_attestation(
+            client_id=client_id,
+            payload_digest=digest,
+            auth_key=auth_key,
+            session_id=session_id,
+            metadata_digest=meta_digest,
+        )
 
     @staticmethod
     def _build_manifest(
@@ -112,11 +123,34 @@ class ActivationAggregator(ABC):
         uploads: Sequence[ClientUpload],
         agg_vectors: Sequence[EncryptedVector],
         metadata: dict[str, Any] | None = None,
+        session_id: str = "",
+        release_scope: str = "",
+        class_mask: dict[int, bool] | None = None,
+        client_class_counts: dict[str, dict[int, int]] | None = None,
     ) -> AggregationManifest:
+        agg_digest = compute_vectors_digest(agg_vectors)
+        c_ids = [u.client_id for u in uploads]
+        resolved_session = session_id
+        if not resolved_session and uploads:
+            att_sessions = {u.attestation.session_id for u in uploads if u.attestation.session_id}
+            if len(att_sessions) == 1:
+                resolved_session = next(iter(att_sessions))
+        mask = dict(class_mask) if class_mask is not None else {}
+        approval = compute_approval_digest(
+            session_id=resolved_session,
+            contributor_ids=c_ids,
+            class_mask=mask,
+            aggregate_digest=agg_digest,
+        )
         return AggregationManifest(
             aggregation_method=method,
-            contributor_ids=[u.client_id for u in uploads],
-            aggregate_digest=compute_vectors_digest(agg_vectors),
+            contributor_ids=c_ids,
+            aggregate_digest=agg_digest,
             attestations=[u.attestation for u in uploads],
             metadata=metadata or {},
+            session_id=resolved_session,
+            release_scope=release_scope,
+            class_mask=mask,
+            client_class_counts=client_class_counts or {},
+            approval_digest=approval,
         )

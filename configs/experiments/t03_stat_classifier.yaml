@@ -1,0 +1,10 @@
+# T03: Statistical Classifier Baseline on Frozen Client Extractor (Gaussian Discriminant)
+experiment_tag: "T03_cifar10_stat_gaussian_nb"
+ampere:
+  server_classifier_mode: "gaussian_nb"
+crypto:
+  scheme: "ckks"
+aggregation:
+  method: "class_proto"
+  pack_classes: true
+  synthetic_samples_per_prototype: 50

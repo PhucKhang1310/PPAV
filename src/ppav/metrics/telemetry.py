@@ -48,16 +48,29 @@ class ExperimentTelemetry:
     synthetic_samples_per_prototype: int = 20
     min_contributors: int = 3
     min_class_contributors: int = 1
+    min_class_samples: int = 1
+    max_client_class_share: float = 1.0
+    verify_aggregate_enabled: bool = True
+    covariance_mode: str = "diagonal"
+    covariance_shrinkage: float = 0.05
+    concat_sampling: str = "per_client_random"
+    concat_total_budget: int | None = None
+    server_classifier_mode: str = "deep_tail"
     pack_classes: bool = False
     classes_per_ciphertext: int = 1
+    cov_classes_per_ciphertext: int = 1
     suppressed_class_fallback: str = "none"
     phase1_reused_checkpoint: bool = False
 
     # Timing breakdown (seconds)
     phase1_client_train_sec: float = 0.0
+    phase2_keygen_sec: float = 0.0
     phase2_extract_sec: float = 0.0
     phase2_encrypt_sec: float = 0.0
     phase2_aggregate_sec: float = 0.0
+    phase2_custodian_verify_sec: float = 0.0
+    phase2_key_reconstruct_sec: float = 0.0
+    phase2_cov_estimate_sec: float = 0.0
     phase2_decrypt_sec: float = 0.0
     crypto_total_sec: float = 0.0
     phase3_server_train_sec: float = 0.0
@@ -69,6 +82,8 @@ class ExperimentTelemetry:
     phase1_model_comm_mib: float = 0.0
     total_plaintext_bytes: int = 0
     total_upload_ciphertext_bytes: int = 0
+    phase2_cov_upload_bytes: int = 0
+    phase2_cov_upload_mib: float = 0.0
     aggregate_ciphertext_bytes: int = 0
     total_plaintext_mib: float = 0.0
     total_upload_ciphertext_mib: float = 0.0
@@ -102,6 +117,7 @@ class ExperimentTelemetry:
         self.phase1_model_comm_mib = self.phase1_model_comm_bytes / MIB
         self.total_plaintext_mib = self.total_plaintext_bytes / MIB
         self.total_upload_ciphertext_mib = self.total_upload_ciphertext_bytes / MIB
+        self.phase2_cov_upload_mib = self.phase2_cov_upload_bytes / MIB
         self.avg_upload_mib_per_client = self.total_upload_ciphertext_mib / max(
             self.num_clients, 1
         )
@@ -203,10 +219,21 @@ def save_run_artifacts(
         "server_epochs": telemetry.server_epochs,
         "synth_per_proto": telemetry.synthetic_samples_per_prototype,
         "min_class_contrib_cfg": telemetry.min_class_contributors,
+        "min_class_samples_cfg": telemetry.min_class_samples,
+        "max_client_share_cfg": f"{telemetry.max_client_class_share:.2f}",
+        "verify_agg": int(telemetry.verify_aggregate_enabled),
+        "cov_mode": telemetry.covariance_mode,
+        "cov_shrinkage": f"{telemetry.covariance_shrinkage:.3f}",
+        "concat_sampling": telemetry.concat_sampling,
+        "concat_budget": (
+            telemetry.concat_total_budget if telemetry.concat_total_budget is not None else "all"
+        ),
+        "server_clf_mode": telemetry.server_classifier_mode,
         "min_obs_class_contrib": telemetry.min_observed_class_contributors,
         "suppressed_classes": len(telemetry.suppressed_classes),
         "pack_classes": int(telemetry.pack_classes),
         "classes_per_ct": telemetry.classes_per_ciphertext,
+        "cov_classes_per_ct": telemetry.cov_classes_per_ciphertext,
         "suppressed_fallback": telemetry.suppressed_class_fallback,
         "reused_p1_ckpt": int(telemetry.phase1_reused_checkpoint),
         "aux_acc": f"{telemetry.phase1_aux_test_acc:.4f}",
@@ -220,12 +247,17 @@ def save_run_artifacts(
         "p1_model_mib": f"{telemetry.phase1_model_comm_mib:.3f}",
         "plain_mib": f"{telemetry.total_plaintext_mib:.3f}",
         "upload_mib": f"{telemetry.total_upload_ciphertext_mib:.3f}",
+        "cov_upload_mib": f"{telemetry.phase2_cov_upload_mib:.3f}",
         "total_proto_mib": f"{telemetry.total_protocol_comm_mib:.3f}",
         "comm_ratio": f"{telemetry.comm_ratio_vs_plaintext:.3f}",
         "phase1_sec": f"{telemetry.phase1_client_train_sec:.2f}",
+        "keygen_sec": f"{telemetry.phase2_keygen_sec:.3f}",
         "extract_sec": f"{telemetry.phase2_extract_sec:.2f}",
         "enc_sec": f"{telemetry.phase2_encrypt_sec:.2f}",
         "agg_sec": f"{telemetry.phase2_aggregate_sec:.2f}",
+        "verify_sec": f"{telemetry.phase2_custodian_verify_sec:.3f}",
+        "reconstruct_sec": f"{telemetry.phase2_key_reconstruct_sec:.3f}",
+        "cov_est_sec": f"{telemetry.phase2_cov_estimate_sec:.3f}",
         "dec_sec": f"{telemetry.phase2_decrypt_sec:.2f}",
         "crypto_sec": f"{telemetry.crypto_total_sec:.2f}",
         "server_sec": f"{telemetry.phase3_server_train_sec:.2f}",

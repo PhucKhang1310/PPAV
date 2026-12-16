@@ -12,13 +12,19 @@ import atexit
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
 from ppav.shamir.custodian import AggregationManifest, DecryptionGate
 
-from .base import ActivationCryptoBackend, EncryptedVector, PublicContext, SecretKeyMaterial
+from .base import (
+    ActivationCryptoBackend,
+    EncryptedVector,
+    PublicContext,
+    SecretKeyMaterial,
+    compute_vectors_digest,
+)
 
 
 def _encrypt_chunk(args: tuple[int, list[float], float]) -> list[tuple[int, int]]:
@@ -208,11 +214,13 @@ class PaillierBackend(ActivationCryptoBackend):
         gate: DecryptionGate | None,
         manifest: AggregationManifest,
         direct_secret: SecretKeyMaterial | None = None,
+        verify_aggregate_fn: Callable[[], str] | None = None,
     ) -> list[np.ndarray]:
         if not cts:
             return []
 
         if gate is not None and gate.mode == "threshold_partial":
+            actual_digest = compute_vectors_digest(cts)
             # Flatten all ciphertexts across the batch so custodians verify manifest once
             flat_cts: list[Any] = []
             lengths: list[int] = []
@@ -226,6 +234,8 @@ class PaillierBackend(ActivationCryptoBackend):
                 manifest=manifest,
                 num_workers=self.num_workers,
                 executor=self._get_executor(),
+                actual_aggregate_digest=actual_digest,
+                verify_aggregate_fn=verify_aggregate_fn,
             )
 
             outputs: list[np.ndarray] = []
@@ -236,4 +246,11 @@ class PaillierBackend(ActivationCryptoBackend):
                 cursor += length
             return outputs
 
-        return super().decrypt_batch_with_gate(cts, pub_ctx, gate, manifest, direct_secret)
+        return super().decrypt_batch_with_gate(
+            cts,
+            pub_ctx,
+            gate,
+            manifest,
+            direct_secret,
+            verify_aggregate_fn=verify_aggregate_fn,
+        )

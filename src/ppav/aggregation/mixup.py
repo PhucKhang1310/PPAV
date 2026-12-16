@@ -68,7 +68,13 @@ class MixupAggregator(ActivationAggregator):
         one_hot[np.arange(len(lbls)), lbls] = 1.0
 
         total_bytes = sum(v.size_bytes for v in enc_vectors)
-        attestation = self._build_attestation(client_id, enc_vectors, auth_key)
+        session_id = str(
+            (shared_state or {}).get("session_id")
+            or pub_ctx.metadata.get("session_id", "")
+        )
+        attestation = self._build_attestation(
+            client_id, enc_vectors, auth_key, session_id=session_id
+        )
 
         return ClientUpload(
             client_id=client_id,
@@ -144,6 +150,8 @@ class MixupAggregator(ActivationAggregator):
                 "group_size": group_k,
                 "max_observed_reuse": max_observed_reuse,
             },
+            session_id=str(pub_ctx.metadata.get("session_id", "")),
+            release_scope=str(pub_ctx.metadata.get("release_scope", "")),
         )
 
         return EncryptedAggregate(

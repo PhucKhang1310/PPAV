@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Sequence
+import hashlib
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -39,6 +40,14 @@ class EncryptedVector:
     payload: Any
     size_bytes: int
     digest: str
+
+
+def compute_vectors_digest(vectors: Sequence[EncryptedVector]) -> str:
+    """Compute a combined SHA-256 digest over a sequence of EncryptedVectors."""
+    hasher = hashlib.sha256()
+    for vec in vectors:
+        hasher.update(vec.digest.encode("utf-8"))
+    return hasher.hexdigest()
 
 
 class ActivationCryptoBackend(ABC):
@@ -137,6 +146,7 @@ class ActivationCryptoBackend(ABC):
         gate: DecryptionGate | None,
         manifest: AggregationManifest,
         direct_secret: SecretKeyMaterial | None = None,
+        verify_aggregate_fn: Callable[[], str] | None = None,
     ) -> list[np.ndarray]:
         """Decrypt a batch through the Shamir DecryptionGate (or direct key if SSS disabled)."""
         if not cts:
@@ -147,7 +157,10 @@ class ActivationCryptoBackend(ABC):
                 raise ValueError("Either gate or direct_secret must be provided for decryption.")
             return self.decrypt_batch_from_key_bytes(cts, direct_secret.serialized, pub_ctx)
 
+        actual_digest = compute_vectors_digest(cts)
         return gate.run_with_reconstructed_key(
             manifest,
             lambda key_bytes: self.decrypt_batch_from_key_bytes(cts, key_bytes, pub_ctx),
+            actual_aggregate_digest=actual_digest,
+            verify_aggregate_fn=verify_aggregate_fn,
         )

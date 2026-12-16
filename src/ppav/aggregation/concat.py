@@ -1,8 +1,17 @@
-"""Method 1: Encrypted Activation Concatenation (Ampere baseline in encrypted domain)."""
+"""Method 1: Encrypted Activation Concatenation (Ampere baseline & budget-matched controls).
+
+Supports:
+  - Full activation transfer (`max_activations_per_client=None, concat_total_budget=None`)
+  - Per-client random cap (`concat_sampling="per_client_random"`)
+  - Class-balanced global budget (`concat_sampling="class_balanced"`, e.g. 510 total =
+    51/class matched to PPAV's server workload, or 2,427 total matched to Packed CKKS
+    communication budget), allocating deterministic per-client, per-class quotas so only
+    budgeted activations are transmitted and counted in upload bytes.
+"""
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -16,13 +25,108 @@ from .base import (
 )
 
 
+def compute_balanced_client_quotas(
+    client_labels: Mapping[str, np.ndarray],
+    num_classes: int,
+    total_budget: int,
+) -> dict[str, dict[int, int]]:
+    """Allocate deterministic per-client, per-class integer quotas summing to <= total_budget.
+
+    First distributes `total_budget` as evenly as possible across classes that have
+    available samples, then splits each class target across clients proportionally
+    to their local class counts (largest-remainder method), capping at each client's
+    available count.
+    """
+    client_ids = sorted(client_labels.keys())
+    avail: dict[str, dict[int, int]] = {cid: {} for cid in client_ids}
+    class_totals: dict[int, int] = {cls: 0 for cls in range(num_classes)}
+
+    for cid in client_ids:
+        lbls = np.asarray(client_labels[cid], dtype=np.int64)
+        for cls in range(num_classes):
+            cnt = int(np.sum(lbls == cls))
+            avail[cid][cls] = cnt
+            class_totals[cls] += cnt
+
+    total_available = sum(class_totals.values())
+    target_total = min(int(total_budget), total_available)
+    if target_total <= 0:
+        return {cid: {cls: 0 for cls in range(num_classes)} for cid in client_ids}
+
+    # Step 1: Balanced per-class targets summing to target_total
+    class_targets: dict[int, int] = {cls: 0 for cls in range(num_classes)}
+    remaining = target_total
+    active_classes = [cls for cls in range(num_classes) if class_totals[cls] > 0]
+    while remaining > 0 and active_classes:
+        base = remaining // len(active_classes)
+        rem = remaining % len(active_classes)
+        next_active: list[int] = []
+        progress = 0
+        for idx, cls in enumerate(active_classes):
+            want = base + (1 if idx < rem else 0)
+            if want == 0:
+                continue
+            can_add = min(want, class_totals[cls] - class_targets[cls])
+            class_targets[cls] += can_add
+            progress += can_add
+            if class_targets[cls] < class_totals[cls]:
+                next_active.append(cls)
+        remaining -= progress
+        if progress == 0:
+            break
+        active_classes = next_active
+
+    # Step 2: Proportional per-client allocation for each class (largest-remainder)
+    quotas: dict[str, dict[int, int]] = {cid: {cls: 0 for cls in range(num_classes)} for cid in client_ids}
+    for cls in range(num_classes):
+        cls_target = class_targets[cls]
+        cls_avail = class_totals[cls]
+        if cls_target <= 0 or cls_avail <= 0:
+            continue
+
+        raw_shares = [(cid, cls_target * avail[cid][cls] / float(cls_avail)) for cid in client_ids]
+        assigned = {cid: min(int(np.floor(s)), avail[cid][cls]) for cid, s in raw_shares}
+        leftover = cls_target - sum(assigned.values())
+
+        # Distribute remainders by descending fractional part (deterministic tie-break by cid)
+        order = sorted(
+            raw_shares,
+            key=lambda item: (-(item[1] - np.floor(item[1])), item[0]),
+        )
+        while leftover > 0:
+            added_any = False
+            for cid, _ in order:
+                if leftover <= 0:
+                    break
+                if assigned[cid] < avail[cid][cls]:
+                    assigned[cid] += 1
+                    leftover -= 1
+                    added_any = True
+            if not added_any:
+                break
+
+        for cid in client_ids:
+            quotas[cid][cls] = assigned[cid]
+
+    return quotas
+
+
 class ConcatAggregator(ActivationAggregator):
     """Concatenates encrypted per-sample activations without homomorphic arithmetic."""
 
     method = "concat"
 
-    def __init__(self, max_activations_per_client: int | None = None) -> None:
+    def __init__(
+        self,
+        max_activations_per_client: int | None = None,
+        concat_sampling: str = "per_client_random",
+        concat_total_budget: int | None = None,
+    ) -> None:
         self.max_activations_per_client = max_activations_per_client
+        self.concat_sampling = str(concat_sampling)
+        self.concat_total_budget = (
+            int(concat_total_budget) if concat_total_budget is not None else None
+        )
 
     def client_prepare(
         self,
@@ -37,8 +141,36 @@ class ConcatAggregator(ActivationAggregator):
     ) -> ClientUpload:
         acts = np.asarray(activations, dtype=np.float32)
         lbls = np.asarray(labels, dtype=np.int64)
+        session_id = str(
+            (shared_state or {}).get("session_id")
+            or pub_ctx.metadata.get("session_id", "")
+        )
 
-        if self.max_activations_per_client is not None and len(acts) > self.max_activations_per_client:
+        quotas_all = (shared_state or {}).get("concat_class_quotas")
+        if self.concat_sampling == "class_balanced" and quotas_all is not None and client_id in quotas_all:
+            client_quota: Mapping[int, int] = quotas_all[client_id]
+            selected_indices: list[int] = []
+            for cls in sorted(client_quota.keys()):
+                q = int(client_quota[cls])
+                if q <= 0:
+                    continue
+                cls_pos = np.where(lbls == cls)[0]
+                if len(cls_pos) == 0:
+                    continue
+                take = min(q, len(cls_pos))
+                chosen = rng.choice(cls_pos, size=take, replace=False)
+                selected_indices.extend(chosen.tolist())
+            selected_indices.sort()
+            if selected_indices:
+                acts = acts[selected_indices]
+                lbls = lbls[selected_indices]
+            else:
+                acts = acts[:0]
+                lbls = lbls[:0]
+        elif (
+            self.max_activations_per_client is not None
+            and len(acts) > self.max_activations_per_client
+        ):
             idx = rng.choice(len(acts), size=self.max_activations_per_client, replace=False)
             acts = acts[idx]
             lbls = lbls[idx]
@@ -48,7 +180,12 @@ class ConcatAggregator(ActivationAggregator):
         ]
         total_bytes = sum(v.size_bytes for v in enc_vectors)
         plaintext_bytes = int(acts.nbytes)
-        attestation = self._build_attestation(client_id, enc_vectors, auth_key)
+        attestation = self._build_attestation(
+            client_id=client_id,
+            vectors=enc_vectors,
+            auth_key=auth_key,
+            session_id=session_id,
+        )
 
         return ClientUpload(
             client_id=client_id,
@@ -73,19 +210,33 @@ class ConcatAggregator(ActivationAggregator):
             all_vectors.extend(upload.payload["vectors"])
             all_labels.append(upload.payload["labels"])
 
-        concat_labels = np.concatenate(all_labels, axis=0) if all_labels else np.zeros((0,), dtype=np.int64)
+        concat_labels = (
+            np.concatenate(all_labels, axis=0) if all_labels else np.zeros((0,), dtype=np.int64)
+        )
         total_bytes = sum(v.size_bytes for v in all_vectors)
+        session_id = str(pub_ctx.metadata.get("session_id", ""))
+        release_scope = str(pub_ctx.metadata.get("release_scope", ""))
         manifest = self._build_manifest(
             method=self.method,
             uploads=uploads,
             agg_vectors=all_vectors,
-            metadata={"num_samples": len(all_vectors)},
+            metadata={
+                "num_samples": len(all_vectors),
+                "concat_sampling": self.concat_sampling,
+                "concat_total_budget": self.concat_total_budget,
+            },
+            session_id=session_id,
+            release_scope=release_scope,
         )
 
         return EncryptedAggregate(
             method=self.method,
             encrypted_vectors=all_vectors,
-            metadata={"labels": concat_labels},
+            metadata={
+                "labels": concat_labels,
+                "concat_sampling": self.concat_sampling,
+                "concat_total_budget": self.concat_total_budget,
+            },
             manifest=manifest,
             total_bytes=total_bytes,
         )
@@ -100,9 +251,17 @@ class ConcatAggregator(ActivationAggregator):
             raise ValueError("No decrypted activations received for concat aggregation.")
         acts = np.stack([np.asarray(v, dtype=np.float32) for v in decrypted_vectors], axis=0)
         labels = np.asarray(aggregate.metadata["labels"], dtype=np.int64)
+        per_cls_counts = {
+            str(int(c)): int(np.sum(labels == c)) for c in sorted(set(labels.tolist()))
+        }
         return DecryptedTrainingSet(
             activations=acts,
             hard_labels=labels,
             soft_labels=None,
-            stats={"num_training_samples": int(len(acts))},
+            stats={
+                "num_training_samples": int(len(acts)),
+                "concat_sampling": str(aggregate.metadata.get("concat_sampling", self.concat_sampling)),
+                "concat_total_budget": aggregate.metadata.get("concat_total_budget"),
+                "selected_samples_per_class": per_cls_counts,
+            },
         )

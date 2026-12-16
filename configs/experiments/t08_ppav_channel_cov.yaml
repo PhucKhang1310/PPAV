@@ -1,0 +1,14 @@
+# T08: PPAV with Shared Channel Covariance & Cross-Class CKKS Packing (34 cov classes/CT)
+experiment_tag: "T08_cifar10_channel_cov"
+crypto:
+  scheme: "ckks"
+aggregation:
+  method: "class_proto"
+  pack_classes: true
+  estimate_variance: true
+  covariance_mode: "channel_shared"
+  covariance_shrinkage: 0.05
+  synthetic_samples_per_prototype: 50
+shamir:
+  verify_aggregate: true
+  prevent_replay: true

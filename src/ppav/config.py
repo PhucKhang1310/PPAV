@@ -44,6 +44,7 @@ class AmpereConfig:
     server_momentum: float = 0.9
     server_weight_decay: float = 5.0e-4
     suppressed_class_fallback: str = "none"  # "none" | "aux_probs" | "aux_logits"
+    server_classifier_mode: str = "deep_tail"  # "deep_tail" | "gaussian_nb" | "linear_calib"
 
 
 @dataclass
@@ -64,18 +65,26 @@ class ShamirConfig:
     threshold: int = 3
     mode: str = "key_split"  # "key_split" | "threshold_partial"
     min_contributors: int = 3
+    verify_aggregate: bool = True
+    prevent_replay: bool = True
 
 
 @dataclass
 class AggregationConfig:
     method: str = "concat"  # "concat" | "class_proto" | "multi_proto" | "mixup"
     max_activations_per_client: int | None = None
+    concat_sampling: str = "per_client_random"  # "per_client_random" | "class_balanced"
+    concat_total_budget: int | None = None
     prototypes_per_class: int = 5
     alignment: str = "shared_anchors"  # "shared_anchors" | "fed_kmeans"
     fed_kmeans_rounds: int = 2
     estimate_variance: bool = True
+    covariance_mode: str = "diagonal"  # "diagonal" | "channel_shared"
+    covariance_shrinkage: float = 0.05
     synthetic_samples_per_prototype: int = 20
     min_class_contributors: int = 1
+    min_class_samples: int = 1
+    max_client_class_share: float = 1.0
     pack_classes: bool = False
     mixup_num_samples: int = 1000
     mixup_group_size: int = 3
@@ -120,12 +129,35 @@ class ExperimentConfig:
             raise ValueError(
                 f"Unsupported ampere.suppressed_class_fallback: {self.ampere.suppressed_class_fallback}"
             )
+        if self.ampere.server_classifier_mode not in {"deep_tail", "gaussian_nb", "linear_calib"}:
+            raise ValueError(
+                f"Unsupported ampere.server_classifier_mode: {self.ampere.server_classifier_mode}"
+            )
         if self.crypto.scheme not in {"none", "paillier", "ckks", "secagg"}:
             raise ValueError(f"Unsupported crypto.scheme: {self.crypto.scheme}")
         if self.aggregation.method not in {"concat", "class_proto", "multi_proto", "mixup"}:
             raise ValueError(f"Unsupported aggregation.method: {self.aggregation.method}")
+        if self.aggregation.concat_sampling not in {"per_client_random", "class_balanced"}:
+            raise ValueError(
+                f"Unsupported aggregation.concat_sampling: {self.aggregation.concat_sampling}"
+            )
+        if (
+            self.aggregation.concat_total_budget is not None
+            and self.aggregation.concat_total_budget < 1
+        ):
+            raise ValueError("aggregation.concat_total_budget must be >= 1 when set")
+        if self.aggregation.covariance_mode not in {"diagonal", "channel_shared"}:
+            raise ValueError(
+                f"Unsupported aggregation.covariance_mode: {self.aggregation.covariance_mode}"
+            )
+        if not (0.0 <= self.aggregation.covariance_shrinkage <= 1.0):
+            raise ValueError("aggregation.covariance_shrinkage must be in [0.0, 1.0]")
         if self.aggregation.min_class_contributors < 1:
             raise ValueError("aggregation.min_class_contributors must be >= 1")
+        if self.aggregation.min_class_samples < 1:
+            raise ValueError("aggregation.min_class_samples must be >= 1")
+        if not (0.0 < self.aggregation.max_client_class_share <= 1.0):
+            raise ValueError("aggregation.max_client_class_share must be in (0.0, 1.0]")
         if self.aggregation.alignment not in {"shared_anchors", "fed_kmeans"}:
             raise ValueError(f"Unsupported aggregation.alignment: {self.aggregation.alignment}")
         if self.shamir.enabled and self.training_mode == "ampere":

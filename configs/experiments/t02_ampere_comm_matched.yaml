@@ -1,0 +1,8 @@
+# T02: Communication-Matched Ampere Baseline (2,427 FP32 activations ~= 9.48 MiB Packed CKKS)
+experiment_tag: "T02_ampere_comm_matched_ckks"
+crypto:
+  scheme: "none"
+aggregation:
+  method: "concat"
+  concat_sampling: "class_balanced"
+  concat_total_budget: 2427

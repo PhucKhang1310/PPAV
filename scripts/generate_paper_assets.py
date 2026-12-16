@@ -215,14 +215,17 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
 
     # Figure 3: Accuracy vs. Activation Upload Trade-off (Cut-3 matched CIFAR-10)
     tradeoff_tags = [
-        ("PPAV (CKKS Proto)", "B05_ppav_ckks_proto", "o"),
-        ("Plaintext Proto", "B04_plain_class_proto", "s"),
-        ("Ampere (Plain Full)", "B03_ampere_plain_concat", "^"),
-        ("CKKS No-BN (16,384-D)", "A01_cut3_no_bottleneck_ckks", "D"),
-        ("CKKS Multi-Proto", "E01_cut3_ckks_multi_proto", "v"),
-        ("CKKS Mixup", "E01_cut3_ckks_mixup", "P"),
-        ("CKKS Concat (cap=1k)", "E01_cut3_ckks_concat_cap1000", "X"),
-        ("Paillier Proto", "B06_paillier_class_proto", "*"),
+        ("PPAV Packed CKKS (R1)", "R1_cifar10_ppav_ckks_packed", "o"),
+        ("PPAV SecAgg (R4)", "R4_cifar10_secagg_class_proto", "p"),
+        ("PPAV Unpacked CKKS (B05)", "B05_ppav_ckks_proto", "h"),
+        ("Plaintext Proto (B04)", "B04_plain_class_proto", "s"),
+        ("Ampere Plain Full (B03)", "B03_ampere_plain_concat", "^"),
+        ("CKKS No-BN 16,384-D (A01)", "A01_cut3_no_bottleneck_ckks", "D"),
+        ("CKKS Multi-Proto (E01)", "E01_cut3_ckks_multi_proto", "v"),
+        ("CKKS Mixup (E01)", "E01_cut3_ckks_mixup", "P"),
+        ("CKKS Concat cap=200 (E01)", "E01_cut3_ckks_concat_cap200", "<"),
+        ("CKKS Concat cap=1k (E01)", "E01_cut3_ckks_concat_cap1000", "X"),
+        ("Threshold Paillier (B06)", "B06_paillier_class_proto", "*"),
     ]
     pts = []
     for label, tag, marker in tradeoff_tags:
@@ -231,7 +234,7 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
             continue
         x = float(np.mean([i["total_upload_ciphertext_mib"] for i in items]))
         y = float(np.mean([i["final_test_acc"] for i in items]) * 100.0)
-        yerr = float(np.std([i["final_test_acc"] for i in items]) * 100.0)
+        yerr = float(np.std([i["final_test_acc"] for i in items], ddof=1 if len(items) > 1 else 0) * 100.0)
         pts.append((label, x, y, yerr, marker))
 
     if pts:
@@ -241,11 +244,12 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
                 max(x, 0.1), y, yerr=yerr, fmt=marker, markersize=8, capsize=3, label=label
             )
         ax.set_xscale("log")
+        ax.set_ylim(74.2, 85.0)
         ax.set_xlabel("Activation Upload Volume (MiB, log scale)")
         ax.set_ylabel("Final Test Accuracy (%)")
-        ax.set_title("Accuracy vs. Communication Trade-off (CIFAR-10, Cut 3, 10 Rounds)")
+        ax.set_title("Accuracy vs. Communication Trade-off (CIFAR-10, Cut 3, 3 Seeds)")
         ax.grid(True, linestyle="--", alpha=0.4)
-        ax.legend(fontsize=7.5, loc="best")
+        ax.legend(fontsize=6.5, ncol=2, loc="upper left", framealpha=0.92)
         fig.tight_layout()
         fig.savefig(assets_dir / "fig3_acc_vs_comm.png", dpi=250)
         fig.savefig(assets_dir / "fig3_acc_vs_comm.pdf")
@@ -284,7 +288,7 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
                 ]
                 valid_x.append(x_idx[i])
                 means.append(float(np.mean(vals)))
-                stds.append(float(np.std(vals)))
+                stds.append(float(np.std(vals, ddof=1 if len(vals) > 1 else 0)))
             if valid_x:
                 ax.errorbar(valid_x, means, yerr=stds, marker="o", capsize=4, label=series_name)
         ax.set_xticks(x_idx)
@@ -302,13 +306,18 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
     # Figure 5: Client Scalability / Stability (N = 5, 10, 20)
     scale_x = [5, 10, 20]
     scale_ppav = ["B05_ppav_ckks_proto", "E02_scale_n10_ppav_ckks", "E02_scale_n20_ppav_ckks"]
+    scale_packed = [
+        "R1_cifar10_ppav_ckks_packed",
+        "R1_scale_n10_ppav_ckks_packed",
+        "R1_scale_n20_ppav_ckks_packed",
+    ]
     scale_amp = ["B03_ampere_plain_concat", "E02_scale_n10_ampere_plain", "E02_scale_n20_ampere_plain"]
     if any(t in grouped for t in scale_ppav[1:]):
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.4, 3.6))
         for label, tags, is_aux in [
             ("B01: Aux Classifier", scale_ppav, True),
             ("B03: Ampere (Plain Full)", scale_amp, False),
-            ("B05: PPAV (CKKS Proto)", scale_ppav, False),
+            ("R1: PPAV Packed CKKS", scale_packed, False),
         ]:
             xs, ys, yerrs = [], [], []
             for n_val, tag in zip(scale_x, tags):
@@ -321,17 +330,21 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
                 ]
                 xs.append(n_val)
                 ys.append(float(np.mean(vals)))
-                yerrs.append(float(np.std(vals)))
+                yerrs.append(float(np.std(vals, ddof=1 if len(vals) > 1 else 0)))
             if xs:
                 ax1.errorbar(xs, ys, yerr=yerrs, marker="o", capsize=4, label=label)
         ax1.set_xticks(scale_x)
-        ax1.set_xlabel("Number of Clients (N)")
+        ax1.set_xlabel("Number of Clients (K)")
         ax1.set_ylabel("Test Accuracy (%)")
         ax1.set_title("Accuracy vs. Client Count")
         ax1.grid(True, linestyle="--", alpha=0.4)
         ax1.legend(fontsize=7.5)
 
-        for label, tags in [("B03: Ampere (Plain Full)", scale_amp), ("B05: PPAV (CKKS Proto)", scale_ppav)]:
+        for label, tags in [
+            ("B03: Ampere (Plain Full)", scale_amp),
+            ("B05: PPAV Unpacked CKKS", scale_ppav),
+            ("R1: PPAV Packed CKKS", scale_packed),
+        ]:
             xs, ups = [], []
             for n_val, tag in zip(scale_x, tags):
                 items = grouped.get(tag, [])
@@ -342,7 +355,7 @@ def _generate_figures(grouped: dict[str, list[dict[str, Any]]], assets_dir: Path
             if xs:
                 ax2.plot(xs, ups, marker="s", label=label)
         ax2.set_xticks(scale_x)
-        ax2.set_xlabel("Number of Clients (N)")
+        ax2.set_xlabel("Number of Clients (K)")
         ax2.set_ylabel("Total Activation Upload (MiB)")
         ax2.set_title("Activation Upload vs. Client Count")
         ax2.grid(True, linestyle="--", alpha=0.4)
@@ -440,6 +453,11 @@ def main() -> None:
             "num_clients": r.get("num_clients", ""),
             "crypto": r.get("crypto_scheme", ""),
             "aggregation": r.get("aggregation_method", ""),
+            "cov_mode": r.get("covariance_mode", "diagonal"),
+            "cov_shrinkage": r.get("covariance_shrinkage", 0.05),
+            "verify_agg": int(bool(r.get("verify_aggregate_enabled", True))),
+            "server_clf_mode": r.get("server_classifier_mode", "deep_tail"),
+            "concat_budget": r.get("concat_total_budget", ""),
             "cut_layer": r.get("cut_layer", ""),
             "bottleneck_channels": r.get("bottleneck_channels", ""),
             "client_rounds": r.get("client_rounds", ""),
@@ -453,9 +471,14 @@ def main() -> None:
             "suppressed_classes": len(r.get("suppressed_classes", [])),
             "p1_model_mib": r.get("phase1_model_comm_mib", 0.0),
             "upload_mib": r.get("total_upload_ciphertext_mib", 0.0),
+            "cov_upload_mib": r.get("phase2_cov_upload_mib", 0.0),
             "total_proto_mib": r.get("total_protocol_comm_mib", 0.0),
             "phase1_sec": r.get("phase1_client_train_sec", 0.0),
+            "keygen_sec": r.get("phase2_keygen_sec", 0.0),
             "extract_sec": r.get("phase2_extract_sec", 0.0),
+            "verify_sec": r.get("phase2_custodian_verify_sec", 0.0),
+            "reconstruct_sec": r.get("phase2_key_reconstruct_sec", 0.0),
+            "cov_est_sec": r.get("phase2_cov_estimate_sec", 0.0),
             "crypto_sec": r.get("phase2_encrypt_sec", 0.0)
             + r.get("phase2_aggregate_sec", 0.0)
             + r.get("phase2_decrypt_sec", 0.0),
@@ -488,8 +511,20 @@ def main() -> None:
                 "worst_class_pct": _fmt_mean_std([x.get("worst_class_acc", 0.0) for x in items], 100.0),
                 "class_sd_pp": _fmt_mean_std([x["per_class_acc_std"] for x in items], 100.0),
                 "upload_mib": _fmt_mean_std([x["total_upload_ciphertext_mib"] for x in items], 1.0),
+                "cov_upload_mib": _fmt_mean_std(
+                    [x.get("phase2_cov_upload_mib", 0.0) for x in items], 1.0, decimals=3
+                ),
                 "total_proto_mib": _fmt_mean_std(
                     [x.get("total_protocol_comm_mib", 0.0) for x in items], 1.0
+                ),
+                "keygen_sec": _fmt_mean_std(
+                    [x.get("phase2_keygen_sec", 0.0) for x in items], 1.0, decimals=3
+                ),
+                "verify_sec": _fmt_mean_std(
+                    [x.get("phase2_custodian_verify_sec", 0.0) for x in items], 1.0, decimals=3
+                ),
+                "cov_est_sec": _fmt_mean_std(
+                    [x.get("phase2_cov_estimate_sec", 0.0) for x in items], 1.0, decimals=3
                 ),
                 "crypto_sec": _fmt_mean_std(
                     [
@@ -498,10 +533,14 @@ def main() -> None:
                     ],
                     1.0,
                 ),
+                "server_sec": _fmt_mean_std(
+                    [x.get("phase3_server_train_sec", 0.0) for x in items], 1.0
+                ),
                 "e2e_sec": _fmt_mean_std([_reconstructed_e2e_sec(x) for x in items], 1.0),
             }
         )
     _write_csv(assets_dir / "paper_aggregated_stats.csv", agg_rows)
+    _generate_paired_comparisons(grouped, assets_dir)
 
     privacy_path = results_dir / "privacy_eval.json"
     privacy_report = None
@@ -513,6 +552,77 @@ def main() -> None:
     _generate_figures(grouped, assets_dir)
     _print_hypothesis_checks(grouped)
     print(f"\n[Assets] Generated CSVs, LaTeX tables, and figures under {assets_dir}")
+
+
+def _generate_paired_comparisons(
+    grouped: dict[str, list[dict[str, Any]]],
+    assets_dir: Path,
+) -> None:
+    """P08: Compute paired per-seed deltas, 95% t-CIs, and paired t-stats across matched checkpoints."""
+    pairs = [
+        ("T08_cifar10_channel_cov", "R1_cifar10_ppav_ckks_packed", "CIFAR-10 ChannelCov vs Diagonal"),
+        ("T09_cifar100_channel_cov", "R1_cifar100_ppav_ckks_packed", "CIFAR-100 ChannelCov vs Diagonal"),
+        ("T10_alpha0.1_channel_cov", "H01_alpha0.1_ppav_ckks", "Alpha=0.1 ChannelCov vs Diagonal"),
+        ("R1_cifar10_ppav_ckks_packed", "T01_ampere_balanced_510", "PPAV Packed vs Ampere-510"),
+        ("R1_cifar10_ppav_ckks_packed", "T02_ampere_comm_matched_ckks", "PPAV Packed vs Ampere-2427"),
+        ("R1_cifar10_ppav_ckks_packed", "T03_cifar10_stat_gaussian_nb", "PPAV DeepTail vs GaussianNB"),
+        ("R1_cifar10_ppav_ckks_packed", "T03b_cifar10_stat_linear_calib", "PPAV DeepTail vs LinearCalib"),
+        ("T06_ablation_packed_verify_on", "T06_ablation_packed_verify_off", "Custodian Verify ON vs OFF"),
+    ]
+    # Exact two-sided 95% t critical values for df = 1..10
+    t_crit_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
+
+    rows: list[dict[str, Any]] = []
+    json_out: list[dict[str, Any]] = []
+    for tag_a, tag_b, label in pairs:
+        runs_a = {int(r["seed"]): r for r in grouped.get(tag_a, []) if "seed" in r}
+        runs_b = {int(r["seed"]): r for r in grouped.get(tag_b, []) if "seed" in r}
+        common_seeds = sorted(set(runs_a.keys()) & set(runs_b.keys()))
+        if not common_seeds:
+            continue
+        deltas_acc = np.array(
+            [(runs_a[s]["final_test_acc"] - runs_b[s]["final_test_acc"]) * 100.0 for s in common_seeds],
+            dtype=np.float64,
+        )
+        deltas_f1 = np.array(
+            [
+                (runs_a[s].get("final_macro_f1", 0.0) - runs_b[s].get("final_macro_f1", 0.0)) * 100.0
+                for s in common_seeds
+            ],
+            dtype=np.float64,
+        )
+        n = len(common_seeds)
+        mean_d = float(np.mean(deltas_acc))
+        sd_d = float(np.std(deltas_acc, ddof=1)) if n > 1 else 0.0
+        se_d = sd_d / np.sqrt(n) if n > 1 else 0.0
+        t_val = mean_d / se_d if se_d > 1e-12 else 0.0
+        ci_half = t_crit_95.get(n - 1, 1.96) * se_d if n > 1 else 0.0
+
+        row = {
+            "comparison": label,
+            "method_a": tag_a,
+            "method_b": tag_b,
+            "paired_seeds": ",".join(str(s) for s in common_seeds),
+            "delta_acc_pp_mean": f"{mean_d:+.2f}",
+            "delta_acc_pp_sd": f"{sd_d:.2f}",
+            "ci95_half_pp": f"{ci_half:.2f}",
+            "paired_t_stat": f"{t_val:.3f}",
+            "delta_macro_f1_pp_mean": f"{float(np.mean(deltas_f1)):+.2f}",
+        }
+        rows.append(row)
+        json_out.append(
+            {
+                **row,
+                "per_seed_delta_acc_pp": {
+                    str(s): float(d) for s, d in zip(common_seeds, deltas_acc.tolist())
+                },
+            }
+        )
+
+    if rows:
+        _write_csv(assets_dir / "paired_comparisons.csv", rows)
+        with (assets_dir / "paired_comparisons.json").open("w", encoding="utf-8") as fh:
+            json.dump(json_out, fh, indent=2)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+# Strict disclosure-control and custodian authorization policy (provisional defaults)
+# Use alongside configs/base.yaml + configs/paper_smc2027.yaml for strict policy runs.
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "key_split"
+  min_contributors: 3
+  verify_aggregate: true
+  prevent_replay: true
+
+aggregation:
+  min_class_contributors: 3
+  min_class_samples: 10
+  max_client_class_share: 0.8

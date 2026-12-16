@@ -25,7 +25,7 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from ppav.aggregation.class_proto import ClassProtoAggregator  # noqa: E402
+from ppav.aggregation.class_proto import ClassProtoAggregator, reconstruct_channel_correlation  # noqa: E402
 from ppav.config import load_config  # noqa: E402
 from ppav.crypto.registry import build_crypto_backend, build_decryption_gate  # noqa: E402
 from ppav.data.datasets import load_dataset_splits  # noqa: E402
@@ -39,6 +39,10 @@ def verify_seed(
     base_configs: list[Path],
     ckpt_dir: Path,
     min_class_contributors: int = 3,
+    min_class_samples: int = 10,
+    max_client_class_share: float = 0.8,
+    covariance_mode: str = "channel_shared",
+    covariance_shrinkage: float = 0.05,
 ) -> dict[str, Any]:
     ckpt_path = ckpt_dir / f"cifar10_dir0.1_n5_cut3_bn16_r10_s{seed}.pt"
     if not ckpt_path.exists():
@@ -54,6 +58,10 @@ def verify_seed(
             "dataset.dirichlet_alpha=0.1",
             "aggregation.pack_classes=true",
             f"aggregation.min_class_contributors={min_class_contributors}",
+            f"aggregation.min_class_samples={min_class_samples}",
+            f"aggregation.max_client_class_share={max_client_class_share}",
+            f"aggregation.covariance_mode={covariance_mode}",
+            f"aggregation.covariance_shrinkage={covariance_shrinkage}",
         ],
     )
     set_global_seed(seed)
@@ -71,19 +79,26 @@ def verify_seed(
     crypto = build_crypto_backend(cfg.crypto)
     pub_ctx, secret = crypto.keygen()
     pub_ctx.metadata["client_ids"] = list(client_ids)
-    gate = build_decryption_gate(secret, pub_ctx, cfg.shamir, auth_keys)
+    pub_ctx.metadata["session_id"] = f"verify_pack_sup_{covariance_mode}_{seed}"
+    pub_ctx.metadata["release_scope"] = f"verify_pack_sup_scope_{covariance_mode}_{seed}"
+    gate = build_decryption_gate(secret, pub_ctx, cfg.shamir, auth_keys, agg_cfg=cfg.aggregation)
 
     agg = ClassProtoAggregator(
         num_classes=bundle.num_classes,
         estimate_variance=True,
         synthetic_samples_per_prototype=0,
         min_class_contributors=min_class_contributors,
+        min_class_samples=min_class_samples,
+        max_client_class_share=max_client_class_share,
         pack_classes=True,
+        covariance_mode=covariance_mode,
+        covariance_shrinkage=covariance_shrinkage,
     )
 
-    # Extract real client activations and compute exact plaintext class sums/sq_sums for ground truth
+    # Extract real client activations and compute exact plaintext class sums/sq_sums/cov for ground truth
     plain_sums: dict[int, np.ndarray] = {}
     plain_sqs: dict[int, np.ndarray] = {}
+    plain_covs: dict[int, np.ndarray] = {}
     plain_counts: dict[int, int] = {c: 0 for c in range(bundle.num_classes)}
     uploads = []
 
@@ -106,6 +121,11 @@ def verify_seed(
                     cq = np.sum(acts[mask].astype(np.float64) ** 2, axis=0)
                     plain_sums[cls] = plain_sums[cls] + cs if cls in plain_sums else cs
                     plain_sqs[cls] = plain_sqs[cls] + cq if cls in plain_sqs else cq
+                    if covariance_mode == "channel_shared":
+                        cc = ClassProtoAggregator._compute_cross_channel_upper(acts[mask]).astype(
+                            np.float64
+                        )
+                        plain_covs[cls] = plain_covs[cls] + cc if cls in plain_covs else cc
 
             uploads.append(
                 agg.client_prepare(cid, acts, lbls, crypto, pub_ctx, auth_keys[cid], rng)
@@ -118,13 +138,18 @@ def verify_seed(
         gate=gate,
         manifest=enc_agg.manifest,
         direct_secret=None if gate is not None else secret,
+        verify_aggregate_fn=enc_agg.verify_aggregate_fn,
     )
 
     suppressed_set = set(int(c) for c in enc_agg.metadata["suppressed_classes"])
     active_groups: list[dict[str, Any]] = enc_agg.metadata["active_groups"]
     n_grp = len(active_groups)
     dec_sums = dec_vecs[:n_grp]
-    dec_sqs = dec_vecs[n_grp:]
+    dec_sqs = dec_vecs[n_grp : 2 * n_grp]
+    has_cov_packed = bool(enc_agg.metadata.get("has_channel_cov", False)) and bool(
+        enc_agg.metadata.get("cov_packed", False)
+    )
+    dec_covs = dec_vecs[2 * n_grp :] if has_cov_packed else []
 
     suppressed_slot_reports: list[dict[str, Any]] = []
     neighbor_slot_reports: list[dict[str, Any]] = []
@@ -172,29 +197,81 @@ def verify_seed(
                     }
                 )
 
+    suppressed_cov_slot_reports: list[dict[str, Any]] = []
+    neighbor_cov_slot_reports: list[dict[str, Any]] = []
+    if has_cov_packed:
+        for cg_pos, cg_meta in enumerate(enc_agg.metadata.get("active_cov_groups", [])):
+            grp_classes = cg_meta["group_classes"]
+            allowed_slots = set(int(s) for s in cg_meta["allowed_slots"])
+            g_cov = np.asarray(dec_covs[cg_pos], dtype=np.float64)
+            has_sup_here = any(c in suppressed_set for c in grp_classes)
+            for slot_i, cls in enumerate(grp_classes):
+                if cls in suppressed_set:
+                    suppressed_cov_slot_reports.append(
+                        {
+                            "group_idx": int(cg_meta["group_idx"]),
+                            "slot_idx": int(slot_i),
+                            "class_id": int(cls),
+                            "decrypted_cov_max_abs": float(np.max(np.abs(g_cov[slot_i]))),
+                            "decrypted_cov_l2": float(np.linalg.norm(g_cov[slot_i])),
+                        }
+                    )
+                elif slot_i in allowed_slots and has_sup_here and cls in plain_covs:
+                    true_mean = plain_sums[cls] / float(plain_counts[cls])
+                    true_sec = plain_sqs[cls] / float(plain_counts[cls])
+                    true_corr, _ = reconstruct_channel_correlation(
+                        true_mean, true_sec, plain_covs[cls], plain_counts[cls], covariance_shrinkage
+                    )
+                    dec_corr, _ = reconstruct_channel_correlation(
+                        true_mean, true_sec, g_cov[slot_i], plain_counts[cls], covariance_shrinkage
+                    )
+                    neighbor_cov_slot_reports.append(
+                        {
+                            "group_idx": int(cg_meta["group_idx"]),
+                            "slot_idx": int(slot_i),
+                            "class_id": int(cls),
+                            "corr_max_abs_err": float(np.max(np.abs(dec_corr - true_corr))),
+                        }
+                    )
+
     max_sup_sum = max((r["decrypted_sum_max_abs"] for r in suppressed_slot_reports), default=0.0)
     max_sup_sq = max((r["decrypted_sq_max_abs"] for r in suppressed_slot_reports), default=0.0)
+    max_sup_cov = max((r["decrypted_cov_max_abs"] for r in suppressed_cov_slot_reports), default=0.0)
     max_nbr_err = max((r["mean_max_abs_err"] for r in neighbor_slot_reports), default=0.0)
+    max_nbr_corr_err = max((r["corr_max_abs_err"] for r in neighbor_cov_slot_reports), default=0.0)
     passed = (
         len(suppressed_set) > 0
         and max_sup_sum < 1e-4
         and max_sup_sq < 1e-4
+        and max_sup_cov < 1e-4
         and max_nbr_err < 1e-2
+        and max_nbr_corr_err < 1e-2
     )
 
     return {
         "seed": int(seed),
+        "covariance_mode": covariance_mode,
         "ckks_poly_modulus_degree": cfg.crypto.ckks_poly_modulus_degree,
         "classes_per_ciphertext": int(enc_agg.metadata["classes_per_ct"]),
+        "cov_classes_per_ciphertext": int(enc_agg.metadata.get("cov_classes_per_ct", 1)),
         "min_class_contributors": int(min_class_contributors),
+        "min_class_samples": int(min_class_samples),
+        "max_client_class_share": float(max_client_class_share),
         "suppressed_classes": sorted(suppressed_set),
+        "suppression_reasons": {
+            str(k): list(v) for k, v in enc_agg.metadata.get("suppression_reasons", {}).items()
+        },
         "partially_suppressed_packed_groups": int(partially_suppressed_groups),
         "max_suppressed_sum_abs": float(max_sup_sum),
         "max_suppressed_sq_abs": float(max_sup_sq),
+        "max_suppressed_cov_abs": float(max_sup_cov),
         "max_neighbor_mean_abs_err": float(max_nbr_err),
+        "max_neighbor_corr_abs_err": float(max_nbr_corr_err),
         "passed": bool(passed),
         "suppressed_slots": suppressed_slot_reports,
+        "suppressed_cov_slots": suppressed_cov_slot_reports,
         "shared_ct_neighbor_slots": neighbor_slot_reports,
+        "shared_ct_neighbor_cov_slots": neighbor_cov_slot_reports,
     }
 
 
@@ -218,24 +295,51 @@ def main() -> None:
         type=int,
         default=[42, 43, 44],
     )
+    parser.add_argument(
+        "--covariance-mode",
+        choices=["diagonal", "channel_shared"],
+        default="channel_shared",
+    )
+    parser.add_argument("--min-class-contributors", type=int, default=3)
+    parser.add_argument("--min-class-samples", type=int, default=10)
+    parser.add_argument("--max-client-class-share", type=float, default=0.8)
     args = parser.parse_args()
 
     results_dir = Path(args.results_dir)
     ckpt_dir = results_dir / "checkpoints"
     base_cfgs = [Path(p) for p in args.base_configs]
 
-    per_seed = [verify_seed(s, base_cfgs, ckpt_dir) for s in args.seeds]
+    per_seed = [
+        verify_seed(
+            s,
+            base_cfgs,
+            ckpt_dir,
+            min_class_contributors=args.min_class_contributors,
+            min_class_samples=args.min_class_samples,
+            max_client_class_share=args.max_client_class_share,
+            covariance_mode=args.covariance_mode,
+        )
+        for s in args.seeds
+    ]
     all_passed = all(r["passed"] for r in per_seed)
     summary = {
         "all_seeds_passed": all_passed,
+        "covariance_mode": args.covariance_mode,
         "seeds": args.seeds,
         "worst_suppressed_sum_abs": max(r["max_suppressed_sum_abs"] for r in per_seed),
         "worst_suppressed_sq_abs": max(r["max_suppressed_sq_abs"] for r in per_seed),
+        "worst_suppressed_cov_abs": max(r["max_suppressed_cov_abs"] for r in per_seed),
         "worst_neighbor_mean_abs_err": max(r["max_neighbor_mean_abs_err"] for r in per_seed),
+        "worst_neighbor_corr_abs_err": max(r["max_neighbor_corr_abs_err"] for r in per_seed),
         "per_seed": per_seed,
     }
 
-    out_path = results_dir / "packed_suppression_audit.json"
+    out_name = (
+        "packed_suppression_cov_audit.json"
+        if args.covariance_mode == "channel_shared"
+        else "packed_suppression_audit.json"
+    )
+    out_path = results_dir / out_name
     with out_path.open("w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
 

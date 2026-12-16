@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ppav.config import CryptoConfig, ShamirConfig
+from ppav.config import AggregationConfig, CryptoConfig, ShamirConfig
 from ppav.shamir.custodian import CustodianPolicy, DecryptionGate, KeyCustodian
 from ppav.shamir.sss import split_secret
 from ppav.shamir.threshold_paillier import split_paillier_private_key
@@ -41,6 +41,7 @@ def build_decryption_gate(
     pub_ctx: PublicContext,
     shamir_cfg: ShamirConfig,
     client_auth_keys: dict[str, bytes],
+    agg_cfg: AggregationConfig | None = None,
 ) -> DecryptionGate | None:
     """Distribute private key material across `num_custodians` via Shamir's Secret Sharing."""
     if not shamir_cfg.enabled:
@@ -49,6 +50,11 @@ def build_decryption_gate(
     policy = CustodianPolicy(
         min_contributors=shamir_cfg.min_contributors,
         require_attestations=True,
+        min_class_contributors=agg_cfg.min_class_contributors if agg_cfg is not None else 1,
+        min_class_samples=agg_cfg.min_class_samples if agg_cfg is not None else 1,
+        max_client_class_share=agg_cfg.max_client_class_share if agg_cfg is not None else 1.0,
+        require_ciphertext_binding=True,
+        prevent_replay=shamir_cfg.prevent_replay,
     )
 
     use_threshold_partial = (
@@ -77,6 +83,7 @@ def build_decryption_gate(
             custodians=custodians,
             threshold=shamir_cfg.threshold,
             mode="threshold_partial",
+            verify_aggregate=shamir_cfg.verify_aggregate,
         )
 
     # Unified GF(P) Shamir key_split mode (works identically for CKKS, Paillier, and Plaintext)
@@ -98,4 +105,5 @@ def build_decryption_gate(
         custodians=custodians,
         threshold=shamir_cfg.threshold,
         mode="key_split",
+        verify_aggregate=shamir_cfg.verify_aggregate,
     )

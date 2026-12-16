@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
 from ppav.shamir.custodian import AggregationManifest, DecryptionGate, digest_bytes
 
-from .base import ActivationCryptoBackend, EncryptedVector, PublicContext, SecretKeyMaterial
+from .base import (
+    ActivationCryptoBackend,
+    EncryptedVector,
+    PublicContext,
+    SecretKeyMaterial,
+    compute_vectors_digest,
+)
 
 
 class PlaintextBackend(ActivationCryptoBackend):
@@ -90,10 +96,16 @@ class PlaintextBackend(ActivationCryptoBackend):
         gate: DecryptionGate | None,
         manifest: AggregationManifest,
         direct_secret: SecretKeyMaterial | None = None,
+        verify_aggregate_fn: Callable[[], str] | None = None,
     ) -> list[np.ndarray]:
         if not cts:
             return []
         if gate is not None:
-            # Still verify custodian quorum/policy even on plaintext baseline
-            gate.authorize_and_reconstruct_key(manifest)
+            # Still verify custodian quorum/policy and ciphertext binding on plaintext baseline
+            actual_digest = compute_vectors_digest(cts)
+            gate.authorize_and_reconstruct_key(
+                manifest,
+                actual_aggregate_digest=actual_digest,
+                verify_aggregate_fn=verify_aggregate_fn,
+            )
         return [np.asarray(ct.payload, dtype=np.float32).reshape(ct.shape).copy() for ct in cts]

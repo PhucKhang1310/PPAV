@@ -148,7 +148,13 @@ class MultiProtoAggregator(ActivationAggregator):
                     all_vecs.append(enc_q)
 
         total_bytes = sum(v.size_bytes for v in all_vecs)
-        attestation = self._build_attestation(client_id, all_vecs, auth_key)
+        session_id = str(
+            (shared_state or {}).get("session_id")
+            or pub_ctx.metadata.get("session_id", "")
+        )
+        attestation = self._build_attestation(
+            client_id, all_vecs, auth_key, session_id=session_id
+        )
 
         return ClientUpload(
             client_id=client_id,
@@ -209,6 +215,8 @@ class MultiProtoAggregator(ActivationAggregator):
             uploads=uploads,
             agg_vectors=all_encrypted,
             metadata={"num_prototypes": len(active_keys)},
+            session_id=str(pub_ctx.metadata.get("session_id", "")),
+            release_scope=str(pub_ctx.metadata.get("release_scope", "")),
         )
 
         return EncryptedAggregate(

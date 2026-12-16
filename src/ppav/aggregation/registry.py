@@ -21,6 +21,8 @@ def build_aggregator(
     if method == "concat":
         return ConcatAggregator(
             max_activations_per_client=cfg.max_activations_per_client,
+            concat_sampling=cfg.concat_sampling,
+            concat_total_budget=cfg.concat_total_budget,
         )
     if method == "class_proto":
         return ClassProtoAggregator(
@@ -28,7 +30,11 @@ def build_aggregator(
             estimate_variance=cfg.estimate_variance,
             synthetic_samples_per_prototype=cfg.synthetic_samples_per_prototype,
             min_class_contributors=cfg.min_class_contributors,
+            min_class_samples=cfg.min_class_samples,
+            max_client_class_share=cfg.max_client_class_share,
             pack_classes=cfg.pack_classes,
+            covariance_mode=cfg.covariance_mode,
+            covariance_shrinkage=cfg.covariance_shrinkage,
         )
     if method == "multi_proto":
         return MultiProtoAggregator(

@@ -63,6 +63,24 @@ def main() -> None:
         help="Optional white-box gradient refinement steps per image (default: 0; e.g. 50 for stronger attack).",
     )
     parser.add_argument(
+        "--covariance-mode",
+        choices=["diagonal", "channel_shared"],
+        default="diagonal",
+        help="Statistical representation to audit (default: diagonal; use channel_shared for T11).",
+    )
+    parser.add_argument(
+        "--covariance-shrinkage",
+        type=float,
+        default=0.05,
+        help="Shrinkage lambda for channel_shared covariance (default: 0.05).",
+    )
+    parser.add_argument(
+        "--distmatch-steps",
+        type=int,
+        default=60,
+        help="Optimization steps for complete-statistics white-box distribution matching (default: 60).",
+    )
+    parser.add_argument(
         "-o",
         "--override",
         action="append",
@@ -85,6 +103,9 @@ def main() -> None:
         decoder_epochs=args.decoder_epochs,
         whitebox_refine_steps=args.whitebox_refine_steps,
         save_visual_path=args.output_figure,
+        covariance_mode=args.covariance_mode,
+        covariance_shrinkage=args.covariance_shrinkage,
+        distmatch_steps=args.distmatch_steps,
     )
 
     out_json = Path(args.output_json)
