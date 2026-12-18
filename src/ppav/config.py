@@ -37,6 +37,7 @@ class AmpereConfig:
     client_lr: float = 0.01
     client_momentum: float = 0.9
     client_weight_decay: float = 5.0e-4
+    suppressed_class_fallback: str = "none"
     server_epochs: int = 20
     server_batch_size: int = 64
     server_lr: float = 0.01
@@ -62,6 +63,8 @@ class ShamirConfig:
     threshold: int = 3
     mode: str = "key_split"  # "key_split" | "threshold_partial"
     min_contributors: int = 3
+    verify_aggregate: bool = False
+    prevent_replay: bool = True
 
 
 @dataclass
@@ -73,6 +76,10 @@ class AggregationConfig:
     fed_kmeans_rounds: int = 2
     estimate_variance: bool = True
     synthetic_samples_per_prototype: int = 20
+    pack_classes: bool = False
+    min_class_contributors: int = 1
+    min_class_samples: int = 1
+    max_client_class_share: float = 1.0
     mixup_num_samples: int = 1000
     mixup_group_size: int = 3
     mixup_dirichlet_alpha: float = 1.0
@@ -106,6 +113,18 @@ class ExperimentConfig:
             raise ValueError(f"Unsupported aggregation.method: {self.aggregation.method}")
         if self.aggregation.alignment not in {"shared_anchors", "fed_kmeans"}:
             raise ValueError(f"Unsupported aggregation.alignment: {self.aggregation.alignment}")
+        agg = self.aggregation
+        if agg.min_class_samples < 1 or agg.min_class_contributors < 1:
+            raise ValueError("Class release requires positive sample and contributor minima.")
+        if not 0 < agg.max_client_class_share <= 1:
+            raise ValueError("max_client_class_share must be in (0, 1].")
+        if self.ampere.suppressed_class_fallback not in {"none", "aux_probs"}:
+            raise ValueError("Unsupported suppressed_class_fallback.")
+        if self.shamir.verify_aggregate and not (
+            self.shamir.enabled and self.shamir.mode == "key_split"
+            and self.crypto.scheme == "ckks" and agg.method == "class_proto"
+        ):
+            raise ValueError("Verified release requires CKKS class_proto and a Shamir key_split gate.")
         if self.shamir.enabled:
             if not (1 <= self.shamir.threshold <= self.shamir.num_custodians):
                 raise ValueError(

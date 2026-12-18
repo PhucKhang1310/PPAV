@@ -6,15 +6,20 @@ import numpy as np
 import pytest
 
 from ppav.config import CryptoConfig, ShamirConfig
+from ppav.crypto.base import EncryptedVector, compute_vectors_digest
 from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
 from ppav.shamir.custodian import AggregationManifest, DecryptionGate, create_attestation
 
 
-def _make_valid_manifest(client_ids: list[str], auth_keys: dict[str, bytes]) -> AggregationManifest:
+def _make_valid_manifest(
+    client_ids: list[str],
+    auth_keys: dict[str, bytes],
+    vectors: list[EncryptedVector],
+) -> AggregationManifest:
     return AggregationManifest(
         aggregation_method="class_proto",
         contributor_ids=client_ids,
-        aggregate_digest="test-digest",
+        aggregate_digest=compute_vectors_digest(vectors),
         attestations=[create_attestation(cid, f"d-{cid}", auth_keys[cid]) for cid in client_ids],
     )
 
@@ -52,7 +57,6 @@ def test_crypto_backend_homomorphic_add_and_weighted_sum(scheme: str, shamir_mod
 
     client_ids = ["uav_0", "uav_1", "uav_2"]
     auth_keys = DecryptionGate.generate_client_auth_keys(client_ids)
-    manifest = _make_valid_manifest(client_ids, auth_keys)
 
     backend = build_crypto_backend(crypto_cfg)
     pub_ctx, secret = backend.keygen()
@@ -72,6 +76,7 @@ def test_crypto_backend_homomorphic_add_and_weighted_sum(scheme: str, shamir_mod
     ct_sum = backend.add(ct1, ct2, pub_ctx)
     ct_mix = backend.weighted_sum([ct1, ct2], [0.35, 0.65], pub_ctx)
     ct_zero = backend.mul_scalar(ct1, 0.0, pub_ctx)
+    manifest = _make_valid_manifest(client_ids, auth_keys, [ct_sum, ct_mix, ct_zero])
 
     dec_sum, dec_mix, dec_zero = backend.decrypt_batch_with_gate(
         [ct_sum, ct_mix, ct_zero],

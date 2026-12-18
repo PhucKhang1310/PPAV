@@ -1,0 +1,56 @@
+seed: 42
+device: "auto"
+output_dir: "outputs/paper_smc2027"
+
+dataset:
+  name: "cifar10"
+  data_dir: "./data"
+  num_classes: 0  # infer from dataset
+  partition: "dirichlet"
+  dirichlet_alpha: 0.5
+  num_clients: 5
+  batch_size: 64
+  num_workers: 2
+  max_samples_per_client: null
+
+model:
+  backbone: "resnet18"
+  cut_layer: 3
+  bottleneck_channels: 16
+  aux_hidden_dim: 128
+
+ampere:
+  suppressed_class_fallback: "aux_probs"
+  client_rounds: 10
+  client_local_epochs: 2
+  client_lr: 0.01
+  client_momentum: 0.9
+  client_weight_decay: 5.0e-4
+  server_epochs: 20
+  server_batch_size: 64
+  server_lr: 0.01
+  server_momentum: 0.9
+  server_weight_decay: 5.0e-4
+
+crypto:
+  scheme: "ckks"
+  ckks_poly_modulus_degree: 8192
+  ckks_coeff_mod_bit_sizes: [60, 40, 40, 60]
+  ckks_global_scale_bits: 40
+
+aggregation:
+  method: "class_proto"
+  estimate_variance: true
+  synthetic_samples_per_prototype: 50
+  pack_classes: true
+  min_class_contributors: 3
+  min_class_samples: 10
+  max_client_class_share: 0.8
+shamir:
+  enabled: true
+  num_custodians: 5
+  threshold: 3
+  mode: "key_split"
+  min_contributors: 3
+  verify_aggregate: true
+  prevent_replay: true

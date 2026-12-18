@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Sequence
+import hashlib
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -41,6 +42,20 @@ class EncryptedVector:
     digest: str
 
 
+def compute_vectors_digest(vectors: Sequence[EncryptedVector]) -> str:
+    """Compute a combined SHA-256 digest over a sequence of EncryptedVectors."""
+    hasher = hashlib.sha256()
+    for vec in vectors:
+        if vec.scheme == "ckks":
+            digest = hashlib.sha256()
+            for chunk in vec.payload["chunks"]:
+                digest.update(chunk.serialize())
+            hasher.update(digest.hexdigest().encode("utf-8"))
+        else:
+            hasher.update(vec.digest.encode("utf-8"))
+    return hasher.hexdigest()
+
+
 class ActivationCryptoBackend(ABC):
     """Uniform Strategy interface for plaintext, Paillier, and CKKS activation crypto."""
 
@@ -65,6 +80,12 @@ class ActivationCryptoBackend(ABC):
         self, a: EncryptedVector, scalar: float, pub_ctx: PublicContext
     ) -> EncryptedVector:
         """Homomorphically multiply an encrypted tensor by a plaintext scalar."""
+
+    def mul_plain(
+        self, a: EncryptedVector, mask: np.ndarray, pub_ctx: PublicContext
+    ) -> EncryptedVector:
+        """Element-wise homomorphic multiplication by a plaintext tensor of matching shape."""
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement mul_plain().")
 
     @abstractmethod
     def decrypt_tensor_from_key_bytes(
@@ -121,6 +142,7 @@ class ActivationCryptoBackend(ABC):
         gate: DecryptionGate | None,
         manifest: AggregationManifest,
         direct_secret: SecretKeyMaterial | None = None,
+        verify_aggregate_fn: Callable[[], str] | None = None,
     ) -> list[np.ndarray]:
         """Decrypt a batch through the Shamir DecryptionGate (or direct key if SSS disabled)."""
         if not cts:
@@ -131,7 +153,10 @@ class ActivationCryptoBackend(ABC):
                 raise ValueError("Either gate or direct_secret must be provided for decryption.")
             return self.decrypt_batch_from_key_bytes(cts, direct_secret.serialized, pub_ctx)
 
+        actual_digest = compute_vectors_digest(cts)
         return gate.run_with_reconstructed_key(
             manifest,
             lambda key_bytes: self.decrypt_batch_from_key_bytes(cts, key_bytes, pub_ctx),
+            actual_aggregate_digest=actual_digest,
+            verify_aggregate_fn=verify_aggregate_fn,
         )

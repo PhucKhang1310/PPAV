@@ -44,6 +44,45 @@ pytest -v
 
 ---
 
+## PPAV-Verified for IEEE SMC 2027
+
+Run the proposed method with its standalone preset.
+
+~~~bash
+python scripts/run_experiment.py -c configs/deployments/ppav_verified.yaml
+~~~
+
+The default uses CIFAR-10, five clients, Dirichlet alpha 0.5 and seed 42.
+Append the following options for each other dataset. The loader infers the class count.
+
+| Dataset | Options |
+| --- | --- |
+| CIFAR-100 | `-o dataset.name=cifar100 -o aggregation.synthetic_samples_per_prototype=20` |
+| GTSRB | `-o dataset.name=gtsrb -o aggregation.synthetic_samples_per_prototype=30` |
+| EuroSAT | `-o dataset.name=eurosat` |
+
+1. Train the ResNet-18 encoder through layer 3 and the auxiliary head for 10
+   FedAvg rounds with two local epochs each. Freeze the shared encoder.
+2. Compute class sums and sums of squares of the 16 x 8 x 8 features locally.
+   Pack four classes per CKKS ciphertext for each moment. Counts remain visible
+   and authenticated. Release a class only when at least three clients contribute
+   at least ten examples in total and no client contributes more than 80%.
+   Omit fully suppressed groups and mask suppressed slots before decryption.
+3. Each of the three approving custodians checks the upload attestations and
+   recomputes the aggregate. The gate reconstructs the key from three of five shares.
+   Train a fresh server tail for 20 epochs on the released means and diagonal
+   Gaussian samples. Preserve the auxiliary probability mass on suppressed classes.
+   If every class is suppressed, skip decryption and use the auxiliary head alone.
+
+This single-process simulation trusts the reconstruction gate. Replay checks
+last for the lifetime of the custodians. CKKS protects the uploaded moments.
+The Phase 1 model updates are outside that protection.
+
+Run `pytest tests/test_verified_policy.py tests/test_ppav_verified.py` to check
+the release rules, CKKS masking and auxiliary fallback without downloading images.
+
+---
+
 ## Running Experiments
 
 Configurations compose cleanly by merging YAML layers (`configs/base.yaml` + crypto config + aggregation config) plus optional `-o section.key=value` overrides.

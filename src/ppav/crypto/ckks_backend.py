@@ -171,6 +171,36 @@ class CKKSBackend(ActivationCryptoBackend):
             digest=digest,
         )
 
+    def mul_plain(
+        self, a: EncryptedVector, mask: np.ndarray, pub_ctx: PublicContext
+    ) -> EncryptedVector:
+        ts = _import_tenseal()
+        flat_mask = np.asarray(mask, dtype=np.float64).reshape(-1)
+        if flat_mask.size != a.num_elements:
+            raise ValueError(
+                f"Plaintext mask size ({flat_mask.size}) != ciphertext elements ({a.num_elements})"
+            )
+        ctx = pub_ctx.raw
+        res_chunks: list[Any] = []
+        cursor = 0
+        for chunk, length in zip(a.payload["chunks"], a.payload["chunk_lengths"]):
+            sub = flat_mask[cursor : cursor + length]
+            cursor += length
+            if length == 0 or float(np.max(np.abs(sub))) < 1e-12:
+                # Guard against TenSEAL transparent-ciphertext error when multiplying by all zeros
+                res_chunks.append(ts.ckks_vector(ctx, [0.0] * max(length, 1)))
+            else:
+                res_chunks.append(chunk * sub.tolist())
+        digest, size_bytes = _ckks_digest_and_size(res_chunks)
+        return EncryptedVector(
+            scheme=self.scheme,
+            shape=a.shape,
+            num_elements=a.num_elements,
+            payload={"chunks": res_chunks, "chunk_lengths": list(a.payload["chunk_lengths"])},
+            size_bytes=size_bytes,
+            digest=digest,
+        )
+
     def decrypt_tensor_from_key_bytes(
         self, ct: EncryptedVector, secret_bytes: bytes, pub_ctx: PublicContext
     ) -> np.ndarray:

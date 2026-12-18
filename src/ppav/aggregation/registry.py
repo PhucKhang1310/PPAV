@@ -25,6 +25,10 @@ def build_aggregator(
     if method == "class_proto":
         return ClassProtoAggregator(
             num_classes=num_classes,
+            min_class_contributors=cfg.min_class_contributors,
+            min_class_samples=cfg.min_class_samples,
+            max_client_class_share=cfg.max_client_class_share,
+            pack_classes=cfg.pack_classes,
             estimate_variance=cfg.estimate_variance,
             synthetic_samples_per_prototype=cfg.synthetic_samples_per_prototype,
         )

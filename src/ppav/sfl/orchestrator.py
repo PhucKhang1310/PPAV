@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import datetime
 import random
+import secrets
 import time
 from typing import Any
 
 import numpy as np
 import torch
 
+from ppav.aggregation.class_proto import NoEligibleClasses
 from ppav.aggregation.multi_proto import MultiProtoAggregator, initialize_shared_anchors
 from ppav.aggregation.registry import build_aggregator
 from ppav.config import ExperimentConfig
 from ppav.crypto.registry import build_crypto_backend, build_decryption_gate
-from ppav.data.datasets import CIFAR10Bundle, load_cifar10_splits
+from ppav.data.datasets import DatasetBundle, load_dataset_splits
 from ppav.metrics.telemetry import ExperimentTelemetry, save_run_artifacts
 from ppav.models.split_backbone import build_split_model
 from ppav.shamir.custodian import DecryptionGate
@@ -30,6 +32,8 @@ def set_global_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def resolve_device(device_str: str) -> torch.device:
@@ -41,7 +45,7 @@ def resolve_device(device_str: str) -> torch.device:
 class AmpereSFLOrchestrator:
     """Runs the 3-phase decoupled Ampere SFL pipeline across isolated simulated roles."""
 
-    def __init__(self, cfg: ExperimentConfig, data_bundle: CIFAR10Bundle | None = None) -> None:
+    def __init__(self, cfg: ExperimentConfig, data_bundle: DatasetBundle | None = None) -> None:
         cfg.validate()
         self.cfg = cfg
         self.device = resolve_device(cfg.device)
@@ -52,7 +56,7 @@ class AmpereSFLOrchestrator:
         set_global_seed(self.cfg.seed)
         rng = np.random.default_rng(self.cfg.seed)
 
-        bundle = self._data_bundle or load_cifar10_splits(self.cfg.dataset, seed=self.cfg.seed)
+        bundle = self._data_bundle or load_dataset_splits(self.cfg.dataset, seed=self.cfg.seed)
         split_model = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
 
         client_ids = list(bundle.client_train_loaders.keys())
@@ -61,14 +65,21 @@ class AmpereSFLOrchestrator:
         # Cryptographic setup: distribute private key via Shamir's Secret Sharing
         crypto = build_crypto_backend(self.cfg.crypto)
         pub_ctx, secret_material = crypto.keygen()
+        verified = self.cfg.shamir.verify_aggregate
+        if verified:
+            session = secrets.token_hex(16)
+            pub_ctx.metadata.update(session_id=session, release_scope=f"{session}_final")
+            rng = np.random.default_rng(self.cfg.seed * 1009 + 7)
         decryption_gate = build_decryption_gate(
             secret=secret_material,
             pub_ctx=pub_ctx,
             shamir_cfg=self.cfg.shamir,
             client_auth_keys=client_auth_keys,
+            agg_cfg=self.cfg.aggregation,
         )
         # Drop direct secret reference when Shamir threshold gate is active
         direct_secret = None if decryption_gate is not None else secret_material
+        del secret_material
 
         aggregator = build_aggregator(
             self.cfg.aggregation,
@@ -96,6 +107,8 @@ class AmpereSFLOrchestrator:
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_name = f"{timestamp}_{self.cfg.crypto.scheme}_{self.cfg.aggregation.method}"
+        if verified:
+            run_name += f"_{bundle.dataset_name}_s{self.cfg.seed}"
         telemetry = ExperimentTelemetry(
             run_name=run_name,
             crypto_scheme=self.cfg.crypto.scheme,
@@ -254,43 +267,66 @@ class AmpereSFLOrchestrator:
             flush=True,
         )
         t_agg = time.perf_counter()
-        encrypted_aggregate = agg_server.aggregate_encrypted_uploads(uploads, rng=rng)
-        telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
-        telemetry.aggregate_ciphertext_bytes += encrypted_aggregate.total_bytes
-
-        print(
-            f"[PPAV] Phase 2c: decrypting aggregate (agg took {telemetry.phase2_aggregate_sec:.2f}s)...",
-            flush=True,
-        )
-        t_dec = time.perf_counter()
-        decrypted_vectors = crypto.decrypt_batch_with_gate(
-            encrypted_aggregate.encrypted_vectors,
-            pub_ctx=pub_ctx,
-            gate=decryption_gate,
-            manifest=encrypted_aggregate.manifest,
-            direct_secret=direct_secret,
-        )
-        server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
-        telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
-        telemetry.aggregation_stats = dict(server_dataset.stats)
+        use_fallback = self.cfg.ampere.suppressed_class_fallback == "aux_probs"
+        try:
+            encrypted_aggregate = agg_server.aggregate_encrypted_uploads(uploads, rng=rng)
+        except NoEligibleClasses:
+            if not use_fallback:
+                raise
+            # No release and no tail training. Other policy failures must propagate.
+            server_dataset = None
+            telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
+            telemetry.aggregation_stats = {
+                "num_prototypes": 0,
+                "num_training_samples": 0,
+                "suppressed_classes": list(range(bundle.num_classes)),
+            }
+        else:
+            telemetry.phase2_aggregate_sec += time.perf_counter() - t_agg
+            telemetry.aggregate_ciphertext_bytes += encrypted_aggregate.total_bytes
+            t_dec = time.perf_counter()
+            verification = {}
+            if verified:
+                verification["verify_aggregate_fn"] = encrypted_aggregate.verify_aggregate_fn
+            decrypted_vectors = crypto.decrypt_batch_with_gate(
+                encrypted_aggregate.encrypted_vectors,
+                pub_ctx=pub_ctx,
+                gate=decryption_gate,
+                manifest=encrypted_aggregate.manifest,
+                direct_secret=direct_secret,
+                **verification,
+            )
+            server_dataset = aggregator.post_decrypt(decrypted_vectors, encrypted_aggregate, rng=rng)
+            telemetry.phase2_decrypt_sec += time.perf_counter() - t_dec
+            telemetry.aggregation_stats = dict(server_dataset.stats)
         telemetry.finalize_comm_metrics()
 
         print(
             f"[PPAV] Phase 2 complete | upload={telemetry.total_upload_ciphertext_mib:.3f} MiB "
             f"(plain={telemetry.total_plaintext_mib:.3f} MiB, ratio={telemetry.comm_ratio_vs_plaintext:.2f}x) | "
             f"enc={telemetry.phase2_encrypt_sec:.2f}s agg={telemetry.phase2_aggregate_sec:.2f}s "
-            f"dec={telemetry.phase2_decrypt_sec:.2f}s | server samples={len(server_dataset.activations)}"
+            f"dec={telemetry.phase2_decrypt_sec:.2f}s | server samples={len(server_dataset.activations) if server_dataset else 0}"
         )
 
         # ------------------------------------------------------------------
         # PHASE 3: Plaintext Server-Side Training on GPU & End-to-End Eval
         # ------------------------------------------------------------------
         t_p3 = time.perf_counter()
-        train_server.train_on_activations(server_dataset, self.cfg.ampere, self.device)
+        if server_dataset is not None:
+            if verified:
+                # Use the paper's independent RNG stream for tail initialization and shuffling.
+                torch.manual_seed(self.cfg.seed * 1009 + 13)
+                fresh = build_split_model(self.cfg.model, num_classes=bundle.num_classes)
+                train_server = TrainingServer(fresh.server_net, num_classes=bundle.num_classes)
+            train_server.train_on_activations(
+                server_dataset, self.cfg.ampere, self.device, paper_shuffle=verified
+            )
         telemetry.phase3_server_train_sec = time.perf_counter() - t_p3
 
         eval_res = train_server.evaluate_end_to_end(
-            split_model.client_net, bundle.test_loader, self.device
+            split_model.client_net, bundle.test_loader, self.device,
+            aux_head=split_model.aux_head if use_fallback else None,
+            suppressed_classes=telemetry.aggregation_stats.get("suppressed_classes"),
         )
         telemetry.final_test_acc = float(eval_res["accuracy"])
         telemetry.final_test_loss = float(eval_res["loss"])
